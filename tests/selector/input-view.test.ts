@@ -346,6 +346,10 @@ function msg(id: string, message: Message): SessionMessageEntry {
 function userEntry(id: string, text: string): SessionMessageEntry {
   return msg(id, { role: "user", content: text, timestamp: 0 });
 }
+/** A message an extension sent on its own account (a custom message, not a user one). */
+function ownMessageEntry(id: string, customType: string, text: string): SessionEntry {
+  return { type: "custom_message", id, parentId: null, timestamp: FIXED_TS, customType, content: text, display: true };
+}
 function assistantEntry(id: string, text: string): SessionMessageEntry {
   const message: AssistantMessage = {
     role: "assistant",
@@ -524,6 +528,21 @@ describe("buildTail", () => {
     const out = buildTail(ctxFor(branch), { firstKeptEntryId: "a2" }, CHUNK_OPTS);
     expect(out).toContain("the real ask"); // the skipped-past real last user msg
     expect(out).not.toContain("continue"); // unstuck injection not surfaced as the task signal
+  });
+
+  it("does not take an extension's own message for the last user message", () => {
+    const branch: SessionEntry[] = [
+      assistantEntry("a0", "the real preceding reply"),
+      userEntry("u0", "the real ask"),
+      assistantEntry("a1", "tail begins"),
+      ownMessageEntry("c1", "session-owl", "Continue from where you left off."), // within the tail
+      assistantEntry("a2", "carrying on"),
+    ];
+    const out = buildTail(ctxFor(branch), { firstKeptEntryId: "a1" }, CHUNK_OPTS);
+    const marker = "<truncated events>";
+    const prelude = out.slice(0, out.indexOf(marker));
+    expect(prelude).toContain("the real ask"); // the person's ask is surfaced from before the cut
+    expect(out.slice(out.indexOf(marker))).toContain("Continue from where you left off."); // the tail stays whole
   });
 
   it("returns empty string when firstKeptEntryId is null (mid-session, open)", () => {

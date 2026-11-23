@@ -128,7 +128,7 @@ describe("firePendingCompactAtSettled", () => {
   }
 
   function makePi() {
-    return { sendUserMessage: vi.fn() };
+    return { sendMessage: vi.fn() };
   }
 
   it("is a no-op without a pending request", () => {
@@ -159,7 +159,7 @@ describe("firePendingCompactAtSettled", () => {
     ]);
   });
 
-  it("onComplete sends the continuation followUp", () => {
+  it("onComplete sends the continuation followUp as the extension's own message", () => {
     vi.useFakeTimers();
     setAgentCompact("on");
     peekSet("the plan");
@@ -168,9 +168,12 @@ describe("firePendingCompactAtSettled", () => {
     firePendingCompactAtSettled(ctx as unknown as Parameters<typeof firePendingCompactAtSettled>[0], pi, false);
     const options = ctx.compact.mock.calls[0]?.[0] as { onComplete: () => void };
     options.onComplete();
-    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
     vi.advanceTimersByTime(600);
-    expect(pi.sendUserMessage).toHaveBeenCalledWith(OWL_COMPACT_CONTINUE_PROMPT, { deliverAs: "followUp" });
+    expect(pi.sendMessage).toHaveBeenCalledWith(
+      { customType: "session-owl", content: OWL_COMPACT_CONTINUE_PROMPT, display: true },
+      { deliverAs: "followUp", triggerTurn: true },
+    );
     vi.useRealTimers();
   });
 
@@ -187,7 +190,7 @@ describe("firePendingCompactAtSettled", () => {
     options.onError(new Error("Nothing to compact"));
     expect(peekPendingCompact(OWL_COMPACT_KEY)).toBeNull();
     vi.advanceTimersByTime(600);
-    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 
@@ -204,7 +207,7 @@ describe("firePendingCompactAtSettled", () => {
     firePendingCompactAtSettled(ctx as unknown as Parameters<typeof firePendingCompactAtSettled>[0], pi, false);
     expect(peekPendingCompact(OWL_COMPACT_KEY)).toBeNull();
     vi.advanceTimersByTime(600);
-    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 
@@ -218,7 +221,7 @@ describe("firePendingCompactAtSettled", () => {
     const options = ctx.compact.mock.calls[0]?.[0] as { onComplete: () => void };
     options.onComplete();
     vi.advanceTimersByTime(600);
-    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 
@@ -232,7 +235,7 @@ describe("firePendingCompactAtSettled", () => {
     const options = ctx.compact.mock.calls[0]?.[0] as { onComplete: () => void };
     options.onComplete();
     vi.advanceTimersByTime(600);
-    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 
@@ -246,7 +249,7 @@ describe("firePendingCompactAtSettled", () => {
     expect(ctx.compact).not.toHaveBeenCalled();
     expect(peekPendingCompact(OWL_COMPACT_KEY)).toBeNull();
     vi.advanceTimersByTime(600);
-    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 
@@ -265,7 +268,7 @@ describe("firePendingCompactAtSettled", () => {
     expect(ctx.compact).not.toHaveBeenCalled();
     expect(peekPendingCompact(OWL_COMPACT_KEY)).toBeNull();
     vi.advanceTimersByTime(600);
-    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 

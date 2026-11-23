@@ -105,12 +105,22 @@ export function makeOwlCompactTool(): ToolDefinition<typeof OWL_COMPACT_PARAMS> 
   };
 }
 
+/** The custom type of the message the extension sends on its own account. */
+const OWN_MESSAGE_TYPE = "session-owl";
+const SHOWN = true;
+const STARTS_A_TURN = true;
+
 /** The message-sending slice of pi's ExtensionAPI the fire needs. */
 export interface FollowUpSender {
-  sendUserMessage: (text: string, options?: { deliverAs: "steer" | "followUp" }) => void;
+  sendMessage: (
+    message: { customType: string; content: string; display: boolean },
+    options: { deliverAs: "steer" | "followUp"; triggerTurn: boolean },
+  ) => unknown;
 }
 
-/** The deferred follow-up: resume text delivered as a queued user message so
+/** The deferred follow-up: resume text delivered as the extension's own
+ *  message — the session shows and stores it under the extension's name, the
+ *  model reads it the way it reads a user message — queued so
  *  anything the user typed during compaction goes first. When the user's
  *  own message already owns the continuation (a steer delivered after the
  *  compaction started a run, or one queued waiting), the follow-up is
@@ -122,7 +132,10 @@ function sendFollowUp(pi: FollowUpSender, text: string, ctx: ExtensionContext): 
         log.info("continuation follow-up skipped: the user's own message owns the continuation");
         return;
       }
-      pi.sendUserMessage(text, { deliverAs: "followUp" });
+      pi.sendMessage(
+        { customType: OWN_MESSAGE_TYPE, content: text, display: SHOWN },
+        { deliverAs: "followUp", triggerTurn: STARTS_A_TURN },
+      );
     } catch (err) {
       log.error(`continuation follow-up failed: ${err instanceof Error ? err.message : String(err)}`);
     }
