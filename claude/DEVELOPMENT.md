@@ -49,8 +49,7 @@ release runbook.
    `claude plugin install session-owl --marketplace avtc/avtc-pi-session-owl`.
    Push MAIN (the squash-merge branch; feature branches are never pushed)
    with the versions bumped: the marketplace and the plugin change in one
-   push, so Claude Code sees the update. Then `claude plugin tag --push`
-   (creates the `<name>--v<version>` git tag) for version-range consumers.
+   push, so Claude Code sees the update. No git tag is made.
 5. The engine may rewrite `claude/.claude-plugin/types/` when its build
    differs — leave them as written (restore from HEAD with
    `git show HEAD:<path> > <path>` only when a gate run needs the
