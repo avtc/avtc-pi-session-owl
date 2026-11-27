@@ -43,11 +43,13 @@ release runbook.
    `claude/` — offline they still resolve via `claude/node_modules`).
 3. Keep the version lock: the root package.json, `plugin.json`, and
    `claude/package.json` versions move together (one number per repo).
-4. Publish: the catalog lives in the `avtc` marketplace
-   (github.com/avtc/avtc-claude-marketplace) with this repo's `claude/`
-   directory as the `git-subdir` source — push MAIN (the squash-merge
-   branch; feature branches are never pushed), bump versions, and the
-   marketplace serves the new copy; then `claude plugin tag --push`
+4. Publish: this repository is its own marketplace —
+   `.claude-plugin/marketplace.json` at the root lists `./claude` and
+   `./claude-subagent-support`, and people install with
+   `claude plugin install session-owl --marketplace avtc/avtc-pi-session-owl`.
+   Push MAIN (the squash-merge branch; feature branches are never pushed)
+   with the versions bumped: the marketplace and the plugin change in one
+   push, so Claude Code sees the update. Then `claude plugin tag --push`
    (creates the `<name>--v<version>` git tag) for version-range consumers.
 5. The engine may rewrite `claude/.claude-plugin/types/` when its build
    differs — leave them as written (restore from HEAD with
