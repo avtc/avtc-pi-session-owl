@@ -782,7 +782,7 @@ class CollapsedOutput implements Component {
     this.hint = hint;
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const rows = this.inner.render(width);
     if (rows.length <= COLLAPSED_LINE_LIMIT) return rows;
     return [...rows.slice(0, COLLAPSED_LINE_LIMIT), this.hint];

@@ -152,7 +152,7 @@ export default defineConfig({
             {
               find: /^(?:\.\.\/)+shims\/pi-ai\/index\.js$/,
               replacement: fileURLToPath(
-                new URL("./node_modules/@earendil-works/pi-ai/dist/utils/typebox-helpers.js", import.meta.url),
+                new URL("./node_modules/@earendil-works/pi-ai/dist/utils/string-enum.js", import.meta.url),
               ),
             },
             {

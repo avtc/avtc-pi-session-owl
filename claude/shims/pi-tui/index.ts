@@ -13,7 +13,7 @@
  *  vendored core's usage). */
 export interface Component {
   /** Render the component to lines for the given viewport width. */
-  render(width: number): string[];
+  render(width: number): readonly string[];
   /** Invalidate cached rendering state (re-render from scratch). */
   invalidate(): void;
 }

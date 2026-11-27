@@ -21,6 +21,7 @@ import {
   createFindTool,
   createGrepTool,
   createLsTool,
+  createReadOnlyTools,
   createReadTool,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -83,7 +84,11 @@ export function workingCopyMutateContext(): MutateContext {
  *  graph `ls`/`find` in the same loop. The pi tool's parameters/execute are kept
  *  verbatim — only `name` (and a short `label`) are overridden. Read-only (pi's
  *  bash/edit/write are never aliased here). */
-function aliasTool(piTool: AgentTool, name: string, label: string): AgentTool {
+/** A tool of any parameter type — the type of pi's built-in read-only tools — so the aliases can
+ *  take each built-in with the schema of its own. */
+type AnyTool = ReturnType<typeof createReadOnlyTools>[number];
+
+function aliasTool(piTool: AnyTool, name: string, label: string): AnyTool {
   return { ...piTool, name, label };
 }
 
@@ -91,7 +96,7 @@ function aliasTool(piTool: AgentTool, name: string, label: string): AgentTool {
  *  as aliases over pi's read/grep/find/ls built-ins bound to `cwd`. Used by the
  *  Selector to inspect the live project (design/plan/research docs, source) to
  *  infer current + planned work beyond the tail. */
-export function makeFileReadTools(cwd: string): AgentTool[] {
+export function makeFileReadTools(cwd: string): AnyTool[] {
   return [
     aliasTool(createReadTool(cwd), FS_READ_TOOL, "Read file"),
     aliasTool(createGrepTool(cwd), FS_GREP_TOOL, "Grep files"),
