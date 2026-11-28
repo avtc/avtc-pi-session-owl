@@ -281,6 +281,59 @@ describe("conversation binding — the runtime assembly", () => {
     expect(branch.map((e) => e.id)).toEqual(["g1", "g2", "g3"]);
   });
 
+  test("an agent loop's load never reads the session transcript: the main conversation's rows stay out of the loop's store", async () => {
+    // The session transcript is the MAIN loop's file; a subagent loop's rows
+    // arrive through its own capture. Re-mirroring the main file into the
+    // loop's store would copy the whole main conversation there, and the
+    // main conversation's first prompt would become the loop's initial prompt.
+    const trow = (uuid: string, parentUuid: string | null, ts: string, text: string) =>
+      JSON.stringify({
+        uuid,
+        parentUuid,
+        type: "user",
+        timestamp: ts,
+        message: { role: "user", content: [{ type: "text", text }] },
+      });
+    files.set(
+      "/cfg/t-main.jsonl",
+      `${trow("m1", null, "2026-11-01T10:00:00.000Z", "main one")}\n${trow("m2", "m1", "2026-11-01T10:01:00.000Z", "main two")}\n`,
+    );
+    state.setCurrentTranscriptPath("/cfg/t-main.jsonl");
+    const key = "sess-sub|agent-own";
+    expect(state.ensureConversation("sess-sub", "agent-own").key).toBe(key);
+    captureAppend(
+      key,
+      claudeRow("x1", null, "the loop's own task") as never,
+      ((k: string) => getSessionStorage(k, "sess-sub", "agent-own").mirror) as never,
+    );
+    const binding = getBinding(key, "sess-sub", "agent-own");
+    await binding.pinCore();
+    expect(binding.branch().map((e) => e.id)).toEqual(["x1"]);
+    const stored = [...files.entries()].filter(([p]) => p.startsWith("/cfg/session-owl/sessions/sess-sub-agent-own/m"));
+    expect(stored.map(([, text]) => text).join("")).not.toContain("main one");
+  });
+
+  test("an over-cap session transcript arms the bootstrap ladder for the main loop only — an agent loop's load never does", async () => {
+    // The ladder rewrites the MAIN conversation's store and re-prepares the
+    // main binding when it lands: armed from a subagent loop's load it made
+    // every subagent spawn force a full reload of the main store.
+    const armed: string[] = [];
+    bridge.arm({
+      ...bridge.currentServices(),
+      armBootstrap: (p: string) => {
+        armed.push(p);
+      },
+    });
+    files.set("/cfg/t-big.jsonl", "x".repeat(5 * 1024 * 1024));
+    state.setCurrentTranscriptPath("/cfg/t-big.jsonl");
+    const sub = getBinding("sess-big|agent-big", "sess-big", "agent-big");
+    await sub.pinCore();
+    expect(armed).toEqual([]);
+    const main = getBinding("sess-big", "sess-big", null);
+    await main.pinCore();
+    expect(armed).toEqual(["/cfg/t-big.jsonl"]);
+  });
+
   test("a load that outruns the budget rejects with StoreLoadingError and never cancels the load", async () => {
     let resolveLoad: () => void = () => {};
     const load = new Promise<string>((resolve) => {

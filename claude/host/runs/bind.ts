@@ -220,12 +220,19 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
       if (parked !== null && parked !== undefined && parked.sessionId === sessionId) {
         return parked.context;
       }
+      // The session transcript is the MAIN loop's file, and every
+      // transcript-driven seam below (the re-mirror, the artifact heal, the
+      // over-cap ladder) rewrites the main conversation's store. A subagent
+      // loop's rows arrive through its own capture and its batches live in
+      // its own directory: its load is mirror-only.
+      const isMainLoop = agentId === null;
       const loaded = await loadStoreState(storage.mirror, storage.ledger, {
         sessionId,
         runAnchor: storage.runAnchor,
         fs: storage.fs,
-        transcriptPath: state.getCurrentTranscriptPath(),
+        transcriptPath: isMainLoop ? state.getCurrentTranscriptPath() : null,
         compactMirror: async () => {
+          if (!isMainLoop) return false;
           try {
             const svcs = services();
             const configDir = state.getCachedConfigDir();
@@ -273,7 +280,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
         // lane the boot's inline run uses — and answer "not run inline" so
         // this load reports the honest degraded backlog while the ladder
         // recovers the rest out-of-band
-        ...(services().armBootstrap !== undefined
+        ...(isMainLoop && services().armBootstrap !== undefined
           ? {
               bootstrapOverCap: (transcriptPath: string) => {
                 services().armBootstrap(transcriptPath);
