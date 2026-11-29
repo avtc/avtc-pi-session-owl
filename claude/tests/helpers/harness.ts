@@ -69,6 +69,9 @@ export function createHarness() {
   // The engine roster `$.agent.list()` answers — tests shape it per scenario
   // (entry shape: { id, spawnedBy?, ... }).
   let agentRoster: Spec[] = [];
+  // What a spawned agent does before it completes (a test drives its tool
+  // calls through dispatch); null ⇒ it completes at once.
+  let spawnScript: ((agentId: string, input: Spec) => Promise<void>) | null = null;
   const toolCalls: Spec[] = [];
   let flunkNextToolCall = false;
   // Registration-refusal knob: simulates the engine's mode refusal
@@ -179,11 +182,18 @@ export function createHarness() {
         // turn.complete{agentId} routes here. The harness completes every
         // spawn on a timer AFTER the run registers its waiter (macrotask
         // after the spawn microtask drain) — full chains settle with no
-        // live model: the answer is empty, usage null, never aborted.
+        // live model: the answer is empty, usage null, never aborted. A
+        // scripted agent completes once its script settles (a failing script
+        // still completes the agent; its rejection surfaces as unhandled).
+        const script = spawnScript;
         setTimeout(() => {
-          if (bridge !== null) {
-            bridge.routeAgentCompletion({ answer: "", isAborted: false, agentId, usage: null });
-          }
+          const complete = () => {
+            if (bridge !== null) {
+              bridge.routeAgentCompletion({ answer: "", isAborted: false, agentId, usage: null });
+            }
+          };
+          if (script === null) complete();
+          else void script(agentId, input).finally(complete);
         }, 0);
         return { model: "fake-model", agentId };
       },
@@ -510,6 +520,11 @@ export function createHarness() {
       },
     },
     registryKeys: () => [...(state.registry.keys() as Iterable<string>)],
+    /** Script what every agent spawned from now on does before it completes
+     *  (null restores the immediate completion). */
+    scriptSpawns: (script: ((agentId: string, input: Spec) => Promise<void>) | null) => {
+      spawnScript = script;
+    },
     setAgentRoster: (entries: Spec[]) => {
       agentRoster = entries;
     },
