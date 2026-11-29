@@ -37,6 +37,15 @@ export interface ResolvedSnapshot {
   record: LedgerRecord;
 }
 
+/** Where a snapshot record's part files live: one directory, or per record
+ *  (a fork serves records its ancestors wrote — their parts stay in the
+ *  writer's directory). */
+export type PartsDir = string | ((record: LedgerRecord) => string);
+
+function partsDirFor(partsDir: PartsDir, record: LedgerRecord): string {
+  return typeof partsDir === "string" ? partsDir : partsDir(record);
+}
+
 function safeId(id: string): string {
   const clean = id.replace(/[^a-zA-Z0-9-]/g, "");
   return clean.length > 0 ? clean : "snap";
@@ -116,7 +125,7 @@ export async function resolveNewestSnapshot(
  */
 export async function resolveLoadSnapshot(
   fs: FsAdapter,
-  dir: string,
+  dir: PartsDir,
   records: readonly LedgerRecord[],
   isLive: LivePredicate,
   ownSummaries: ReadonlySet<string>,
@@ -155,7 +164,7 @@ export async function resolveLoadSnapshot(
  *  same rules as the newest-only walk). */
 async function collectSnapshotCandidates(
   fs: FsAdapter,
-  dir: string,
+  dir: PartsDir,
   records: readonly LedgerRecord[],
   isLive: LivePredicate,
 ): Promise<ResolvedSnapshot[]> {
@@ -179,7 +188,7 @@ async function collectSnapshotCandidates(
         break;
       }
       try {
-        joined += await fs.readText(`${dir}/${f}`);
+        joined += await fs.readText(`${partsDirFor(dir, r)}/${f}`);
       } catch (err) {
         log.info(`snapshot resolve: part unreadable, snapshot orphaned (${f}): ${errText(err)}`);
         orphan = true; // missing part (crash between part and line)

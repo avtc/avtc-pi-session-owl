@@ -45,6 +45,7 @@ import { groupRows } from "../capture/grouper.js";
 import { userTextOf } from "../compaction/floor.js";
 import type { FsAdapter } from "./fs-adapter.js";
 import {
+  compareFoldOrder,
   foldLedger,
   type LedgerRecord,
   LedgerWriter,
@@ -53,7 +54,7 @@ import {
   quarantineAfterLastLiveCheck,
 } from "./ledger.js";
 import { type MirroredRow, MirrorWriter, type SweepResult, sweepMirror } from "./mirror.js";
-import { resolveLoadSnapshot } from "./snapshot.js";
+import { type PartsDir, resolveLoadSnapshot } from "./snapshot.js";
 import { normalizeSummaryText, SUMMARY_RECORD_TYPE } from "./summary-identity.js";
 
 export type { SessionMarker } from "./session-marker.js";
@@ -61,6 +62,42 @@ export { SESSION_MARKER_FILENAME } from "./session-marker.js";
 
 /** The row custom type the port's branch entries carry (inert to the fold). */
 export const ROW_TYPE = "session-owl.row";
+
+/** A fork's inherited records: its ancestors' records through the fork
+ *  point, and the directory each one's snapshot parts live in (the
+ *  conversation that wrote it). */
+export interface InheritedRecords {
+  records: readonly LedgerRecord[];
+  partsDirOf(record: LedgerRecord): string;
+}
+
+/** Merge two fold-ordered record lists into one (an own record that repeats
+ *  an inherited identity is dropped — the inherited copy stands). */
+function mergeFoldOrder(
+  inherited: readonly LedgerRecord[],
+  own: readonly LedgerRecord[],
+  inheritedIds: ReadonlySet<string>,
+): LedgerRecord[] {
+  const out: LedgerRecord[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < inherited.length || j < own.length) {
+    const a = inherited[i];
+    const b = own[j];
+    if (b !== undefined && inheritedIds.has(`${b.producerId}:${b.seq}`)) {
+      j += 1;
+      continue;
+    }
+    if (a !== undefined && (b === undefined || compareFoldOrder(a, b) <= 0)) {
+      out.push(a);
+      i += 1;
+    } else if (b !== undefined) {
+      out.push(b);
+      j += 1;
+    }
+  }
+  return out;
+}
 
 /** The compaction run's record anchor holder. Set for the duration of a
  *  compaction run (the hook's begin/end seam): every non-observation record
@@ -353,10 +390,19 @@ export async function prepareStoreContext(
      *  appends under the same anchor. Absent: this context anchors at the
      *  live tip (the non-run behavior). */
     runAnchor?: RunAnchorHolder;
+    /** A fork's inherited records, served together with its own fold. */
+    inherited?: InheritedRecords;
   } = {},
 ): Promise<PreparedContext> {
   const isLive = opts.isLive ?? (() => true);
   const runAnchor: RunAnchorHolder = opts.runAnchor ?? { current: null };
+  const inherited = opts.inherited ?? null;
+  const inheritedRecords = inherited === null ? [] : [...inherited.records].sort(compareFoldOrder);
+  const inheritedIds = new Set(inheritedRecords.map((r) => `${r.producerId}:${r.seq}`));
+  const partsDir: PartsDir =
+    inherited === null
+      ? dir
+      : (r: LedgerRecord) => (inheritedIds.has(`${r.producerId}:${r.seq}`) ? inherited.partsDirOf(r) : dir);
   let snapshot: { details: unknown; record: LedgerRecord } | null = null;
   let flushed: LedgerRecord[] = [];
   let droppedCount = 0;
@@ -449,7 +495,9 @@ export async function prepareStoreContext(
         `blind-window quarantine: ${freshDrops} record(s) past the last live CHECK dropped (fold=${fold.records.length} kept=${kept.length})`,
       );
     }
-    flushed = kept;
+    // a fork's inherited records are a frozen cut of its ancestors: never
+    // quarantined here, merged into the served order with the own fold
+    flushed = inheritedRecords.length === 0 ? kept : mergeFoldOrder(inheritedRecords, kept, inheritedIds);
     // the fold-level view: how many records the blind set keeps out of THIS
     // fold (sticky across refreshes — construction drops count from the start)
     droppedCount = fold.records.length - kept.length;
@@ -469,7 +517,7 @@ export async function prepareStoreContext(
       const text = userTextOf(entry);
       if (text !== null && text.length > 0) witnesses.add(normalizeSummaryText(text));
     }
-    snapshot = await resolveLoadSnapshot(fs, dir, kept, live, witnesses);
+    snapshot = await resolveLoadSnapshot(fs, partsDir, flushed, live, witnesses);
   };
   // the context-construction fold keeps every record: process start has no
   // transcript, so no liveness predicate exists yet — evaluating the blind

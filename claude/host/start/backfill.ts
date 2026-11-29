@@ -19,9 +19,20 @@ import { getCore } from "../core-instances.js";
 import { SupersededError, sanitize } from "../state.js";
 import type { FsAdapter } from "../storage/fs-adapter.js";
 import type { LedgerWriter } from "../storage/ledger.js";
-import { batchNameParts, type MirrorWriter, type SweepResult, sweepMirror } from "../storage/mirror.js";
+import {
+  batchNameParts,
+  type MirroredRow,
+  type MirrorWriter,
+  type SweepResult,
+  sweepMirror,
+} from "../storage/mirror.js";
 import { SESSION_MARKER_FILENAME } from "../storage/session-marker.js";
-import { type PreparedContext, prepareStoreContext, ROW_TYPE } from "../storage/store-context.js";
+import {
+  type InheritedRecords,
+  type PreparedContext,
+  prepareStoreContext,
+  ROW_TYPE,
+} from "../storage/store-context.js";
 import { sweepWithStitch } from "./compact-mirror.js";
 import { captureInitialPrompt, ensureNGoalSeeded } from "./initial-prompt.js";
 import type { PendingEvaluator } from "./pending.js";
@@ -64,6 +75,20 @@ function conversationOrderKeyOf(mirror: MirrorWriter, uuidFile: ReadonlyMap<stri
     ).padStart(SEQ_KEY_WIDTH, "0")}`;
     keyCache.set(uuid, key);
     return key;
+  };
+}
+
+/** A fork's row-order key: its inherited rows first, in their own order
+ *  (every row of the fork follows its fork point), then its own rows in the
+ *  conversation order. */
+function inheritedFirstKeyOf(
+  inherited: readonly MirroredRow[],
+  own: (uuid: string) => string,
+): (uuid: string) => string {
+  const at = new Map(inherited.map((r, i) => [r.uuid, i] as const));
+  return (uuid: string): string => {
+    const i = at.get(uuid);
+    return i === undefined ? `1|${own(uuid)}` : `0|${String(i).padStart(TIMESTAMP_KEY_WIDTH, "0")}`;
   };
 }
 
@@ -188,6 +213,10 @@ export interface LoadStoreOptions {
   /** The conversation's shared compaction run anchor holder (see
    *  store-context's RunAnchorHolder). */
   runAnchor?: { current: string | null };
+  /** A fork's base: its ancestors' rows through the fork point (indexed
+   *  ahead of its own rows, never flushed) and their records (served with
+   *  its own fold). */
+  inherited?: InheritedRecords & { rows: readonly MirroredRow[] };
 }
 
 /** The unified store load's outcome. */
@@ -258,10 +287,14 @@ export async function loadStoreState(
     if (remirrored > 0) await mirror.flush();
   }
 
-  mirror.reorderBy(conversationOrderKeyOf(mirror, sweep.uuidFile));
+  const inherited = opts.inherited;
+  if (inherited !== undefined) mirror.adoptRows(inherited.rows);
+  const orderKey = conversationOrderKeyOf(mirror, sweep.uuidFile);
+  mirror.reorderBy(inherited === undefined ? orderKey : inheritedFirstKeyOf(inherited.rows, orderKey));
   const prepared = await prepareStoreContext(fs, dir, ledger, mirror, {
     ...(opts.healLedger !== undefined ? { healLedger: opts.healLedger } : {}),
     ...(opts.runAnchor !== undefined ? { runAnchor: opts.runAnchor } : {}),
+    ...(inherited !== undefined ? { inherited } : {}),
   });
   return { prepared, transcript, sweep, remirrored, forkAdopted, bootstrapBlocked };
 }

@@ -62,6 +62,8 @@ import { isConflictPaused } from "../conflicts/pause.js";
 import { type CoreHandle, getCore } from "../core-instances.js";
 import type { StageDumpLocation } from "../dumps/module.js";
 import * as bridge from "../engine-bridge.js";
+import { partsDirOf } from "../fork/base.js";
+import { forkStateOf } from "../fork/registry.js";
 import { type ConfirmFn, makeNotifyAdapter } from "../notify/adapter.js";
 import { checkpointService } from "../rewind/checkpoint-service.js";
 import { getInstalledSettingsHandle, PORT_DEFAULTS_CONFIG } from "../settings/consumer.js";
@@ -71,6 +73,7 @@ import { captureInitialPrompt } from "../start/initial-prompt.js";
 import { runLedgerHeal } from "../start/ledger-heal.js";
 import * as state from "../state.js";
 import { serveStatusReport } from "../status/report.js";
+import type { LedgerRecord } from "../storage/ledger.js";
 import { getSessionStorage } from "../storage/session-storage.js";
 import { newSnapshotId, persistSnapshotText } from "../storage/snapshot.js";
 import type { PreparedContext } from "../storage/store-context.js";
@@ -226,9 +229,21 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
       // loop's rows arrive through its own capture and its batches live in
       // its own directory: its load is mirror-only.
       const isMainLoop = agentId === null;
+      // a fork loop serves its base ahead of its own state
+      const fork = isMainLoop ? undefined : forkStateOf(key);
+      const base = fork?.status === "ready" ? fork.base : null;
       const loaded = await loadStoreState(storage.mirror, storage.ledger, {
         sessionId,
         runAnchor: storage.runAnchor,
+        ...(base !== null
+          ? {
+              inherited: {
+                rows: base.rows,
+                records: base.records,
+                partsDirOf: (record: LedgerRecord) => partsDirOf(base, record),
+              },
+            }
+          : {}),
         fs: storage.fs,
         transcriptPath: isMainLoop ? state.getCurrentTranscriptPath() : null,
         compactMirror: async () => {

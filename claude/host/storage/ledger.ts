@@ -304,6 +304,14 @@ function isCapRefusalText(message: string): boolean {
   return /4194304|4 ?MiB|byte limit|exceeds.*cap/i.test(message);
 }
 
+/** The fold's total order: timestamp, then producer, then the producer's
+ *  sequence. */
+export function compareFoldOrder(a: LedgerRecord, b: LedgerRecord): number {
+  if (a.ts !== b.ts) return a.ts - b.ts;
+  if (a.producerId !== b.producerId) return a.producerId < b.producerId ? -1 : 1;
+  return a.seq - b.seq;
+}
+
 /** Fold every ledger batch in the directory into the total order. */
 export async function foldLedger(fs: FsAdapter, dir: string, opts: FoldLedgerOpts = {}): Promise<FoldResult> {
   let names: string[];
@@ -365,11 +373,7 @@ export async function foldLedger(fs: FsAdapter, dir: string, opts: FoldLedgerOpt
     }
     if (opts.stopOnRestatement === true && (lineageRestatements > 0 || overCapFiles > 0)) stoppedEarly = true;
   }
-  records.sort((a, b) => {
-    if (a.ts !== b.ts) return a.ts - b.ts;
-    if (a.producerId !== b.producerId) return a.producerId < b.producerId ? -1 : 1;
-    return a.seq - b.seq;
-  });
+  records.sort(compareFoldOrder);
   if (overCapFiles > 0) {
     log.info(
       `ledger fold: ${overCapFiles} batch(es) over the read cap — invisible to this fold; the heal seam rewrites them`,

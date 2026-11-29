@@ -299,6 +299,25 @@ export async function forkStepForRow(
     cutBase: (point) => cutFromParent(point, sessionId, io),
     persist: (base) => writeForkDescriptor(forkStorage.fs, forkStorage.dir, base),
   });
+  // The base rows enter the fork's mirror before its first row is captured:
+  // that row's inferred parent is then the fork point — a durable edge in
+  // the fork's own batch (the adopted rows are indexed, never flushed). Only
+  // at the detecting row: a later turn's re-created mirror starts empty and
+  // its first row bridges to the previous turn's rows once they are loaded.
+  const inherited = forkRowsOf(forks.get(key));
+  if (inherited !== null && forkStorage.mirror.rowByUuid(inherited.point) === undefined) {
+    forkStorage.mirror.adoptRows(inherited.rows);
+  }
+}
+
+/** The rows a fork's base inherits, as far as they are known (the ready
+ *  base's, or a pending base's already-cut rows), with the fork point. */
+function forkRowsOf(state: ForkState | undefined): { rows: readonly MirroredRow[]; point: string } | null {
+  if (state?.status === "ready") return { rows: state.base.rows, point: state.point.parentLastUuid };
+  if (state?.status === "pending" && state.rows !== null && state.point !== null) {
+    return { rows: state.rows, point: state.point.parentLastUuid };
+  }
+  return null;
 }
 
 /** Drop one fork's registry entry (its pending re-reads stop at their next
