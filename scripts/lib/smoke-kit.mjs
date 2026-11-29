@@ -67,6 +67,16 @@ export async function startMockServer() {
  *  smoke (a plugin tool called end-to-end in a real `claude -p` session). */
 export async function startSequencedMock(toolName, input, toolUseId = "tu_smoke_tool") {
   let call = 0;
+  return await startRoutedMock(() => {
+    call += 1;
+    return call === 1 ? [{ type: "tool_use", id: toolUseId, name: toolName, input }] : [{ type: "text", text: "ok" }];
+  });
+}
+
+/** The routed mock: `answer(body)` picks each reply's content blocks from
+ *  the request (text and tool_use blocks), plain JSON or SSE. */
+export async function startRoutedMock(answer) {
+  let call = 0;
   const server = (await import("node:http")).createServer((req, res) => {
     if (req.method === "HEAD" || req.url.includes("count_tokens")) {
       res.writeHead(200, { "content-type": "application/json" }).end("{}");
@@ -76,20 +86,19 @@ export async function startSequencedMock(toolName, input, toolUseId = "tu_smoke_
       res.writeHead(404).end();
       return;
     }
-    let body = "";
-    req.on("data", (c) => (body += c));
+    let raw = "";
+    req.on("data", (c) => (raw += c));
     req.on("end", () => {
-      let stream = false;
+      let body = {};
       try {
-        stream = JSON.parse(body).stream === true;
+        body = JSON.parse(raw);
       } catch {
-        stream = false;
+        body = {};
       }
+      const stream = body.stream === true;
       call += 1;
-      const toolUse = call === 1;
-      const content = toolUse
-        ? [{ type: "tool_use", id: toolUseId, name: toolName, input }]
-        : [{ type: "text", text: "ok" }];
+      const content = answer(body);
+      const toolUse = content.some((block) => block.type === "tool_use");
       const msg = {
         id: `msg_mock_seq_${call}`,
         type: "message",

@@ -16,13 +16,18 @@
 // tool_use — the debug log must show the tool REGISTERED (visible after
 // <N>ms) and the transcript's tool_result row must carry the real serve
 // (non-empty content, not an error row).
+//
+// Phase 3 (fork subagent): a content-routed mock has the main loop spawn a
+// fork subagent, and the fork call owl_recall for the initial prompt — the
+// plugin log must show the fork's base ready, the fork's directory must hold
+// its fork-base.json, and the fork's recall must serve the parent's prompt.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runClaude, startMockServer, startSequencedMock, typesGuard } from "./lib/smoke-kit.mjs";
+import { runClaude, startMockServer, startRoutedMock, startSequencedMock, typesGuard } from "./lib/smoke-kit.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 // the REPO ROOT as one --plugin-dir: the engine loads every child folder
@@ -124,7 +129,75 @@ const ok2 = r2.status === 0 && registered && served;
 const ms = Date.now() - t0;
 const ms2 = Date.now() - t1;
 
-const ok = ok1 && ok2;
+// --- phase 3: a fork subagent serves its parent's memory ----------------------
+const MARK = "SMOKE_MAIN build the demo";
+const TU_AGENT = "tu_smoke_fork";
+const TU_FORK_RECALL = "tu_smoke_fork_recall";
+const routed = await startRoutedMock((body) => {
+  const msgs = Array.isArray(body.messages) ? body.messages : [];
+  const all = JSON.stringify(msgs);
+  const last = JSON.stringify(msgs.at(-1)?.content ?? "");
+  const tools = Array.isArray(body.tools) ? body.tools.map((t) => t.name) : [];
+  if (all.includes(TU_FORK_RECALL)) return [{ type: "text", text: "fork done" }];
+  // the fork: its directive follows the parent's conversation
+  if (all.includes("Your directive") && tools.includes(RECALL)) {
+    return [{ type: "tool_use", id: TU_FORK_RECALL, name: RECALL, input: { ids: ["oInitialPrompt"] } }];
+  }
+  if (all.includes(MARK) && tools.includes("Agent")) {
+    if (last.includes(TU_AGENT)) return [{ type: "text", text: "main done" }];
+    const input = { description: "smoke", subagent_type: "fork", prompt: "recall the parent memory" };
+    return [{ type: "tool_use", id: TU_AGENT, name: "Agent", input }];
+  }
+  return [{ type: "text", text: "ok" }];
+});
+const cfg3 = mkdtempSync(join(tmpdir(), "owl-live-smoke-fork-"));
+const t2 = Date.now();
+const r3 = await runClaude(["-p", MARK, "--dangerously-skip-permissions", "--plugin-dir", pluginDir], {
+  env: {
+    ...process.env,
+    CLAUDE_CONFIG_DIR: cfg3,
+    ANTHROPIC_BASE_URL: routed.base,
+    ANTHROPIC_AUTH_TOKEN: "smoke",
+    ANTHROPIC_MODEL: "mock-model",
+  },
+  cwd: cfg3,
+  timeoutMs: 180_000,
+});
+/** Every file under a directory. */
+function filesUnder(dir, out = []) {
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) filesUnder(p, out);
+    else out.push(p);
+  }
+  return out;
+}
+const files3 = filesUnder(cfg3);
+const pluginLog = files3
+  .filter((p) => /avtc-pi-session-owl[\\/]\d+\.log$/.test(p))
+  .map((p) => readFileSync(p, "utf8"))
+  .join("\n");
+const baseReady = /fork: base ready key=\S+\|\S+/.test(pluginLog);
+const descriptor = files3.some((p) => /session-owl[\\/]sessions[\\/][^\\/]+-[^\\/]+[\\/]fork-base\.json$/.test(p));
+let forkRecall = null;
+for (const p of files3.filter((f) => /[\\/]subagents[\\/][^\\/]+\.jsonl$/.test(f))) {
+  for (const line of readFileSync(p, "utf8").split("\n")) {
+    if (!line.includes(TU_FORK_RECALL)) continue;
+    try {
+      for (const block of JSON.parse(line).message?.content ?? []) {
+        if (block.type === "tool_result" && block.tool_use_id === TU_FORK_RECALL) forkRecall = block;
+      }
+    } catch {
+      // non-json line
+    }
+  }
+}
+const recalled = forkRecall !== null && forkRecall.is_error !== true && JSON.stringify(forkRecall).includes(MARK);
+const ok3 = r3.status === 0 && baseReady && descriptor && recalled;
+const ms3 = Date.now() - t2;
+
+const ok = ok1 && ok2 && ok3;
 console.log(
   `[live-smoke] ${ok ? "ok" : "FAIL"} (exit=${r.status}, loadLine=${loaded}, refused=${refused}, answered=${answered}, ${ms}ms)`,
 );
@@ -132,10 +205,13 @@ console.log(
   `[live-smoke] serve: ${ok2 ? "ok" : "FAIL"} (exit=${r2.status}, registered=${registered}, served=${served}, ${ms2}ms, claude ${String(probe.stdout).trim()})`,
 );
 if (!ok2 && servedRow === null) console.log("[live-smoke] serve: no tool_result row found for the forced call");
-if (!ok1 || !ok2) {
+console.log(
+  `[live-smoke] fork: ${ok3 ? "ok" : "FAIL"} (exit=${r3.status}, baseReady=${baseReady}, descriptor=${descriptor}, recalled=${recalled}, ${ms3}ms)`,
+);
+if (!ok1 || !ok2 || !ok3) {
   console.log(
     "[live-smoke] stderr tail:",
-    String(r2.stderr ?? r.stderr)
+    String((ok3 ? (r2.stderr ?? r.stderr) : r3.stderr) ?? "")
       .split("\n")
       .filter(Boolean)
       .slice(-4)
@@ -145,7 +221,9 @@ if (!ok1 || !ok2) {
 }
 server.close();
 seq.server.close();
+routed.server.close();
 restoreTypes();
 rmSync(cfg, { recursive: true, force: true });
 rmSync(cfg2, { recursive: true, force: true });
+rmSync(cfg3, { recursive: true, force: true });
 process.exit(ok ? 0 : 1);
