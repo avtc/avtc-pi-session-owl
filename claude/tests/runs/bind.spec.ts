@@ -15,6 +15,7 @@ import { DEFAULT_CONFIG } from "../../core/src/config/schema.js";
 import { captureAppend, releaseCapture } from "../../host/capture/append-handler.js";
 import { evictResidentConversation } from "../../host/core-instances.js";
 import * as bridge from "../../host/engine-bridge.js";
+import { _resetForks, detectFork } from "../../host/fork/registry.js";
 import { checkpointService } from "../../host/rewind/checkpoint-service.js";
 import { _resetBindings, getBinding, raceLoadBudget, releaseBinding, StoreLoadingError } from "../../host/runs/bind.js";
 import {
@@ -48,6 +49,7 @@ describe("conversation binding — the runtime assembly", () => {
     state._resetForTest();
     _resetSettingsConsumerForTest();
     _resetBindings();
+    _resetForks();
     _resetWidgetLine();
     state.resolveConfigDir("/cfg", null);
     modelCalls = [];
@@ -431,6 +433,49 @@ describe("conversation binding — the runtime assembly", () => {
     expect(branch.map((e) => e.id)).toEqual(["o1", "o2", "n1"]);
   });
 
+  test("commandDeps.observerSplitAfter cuts the gap after the session's fork points on the branch", async () => {
+    const binding = getBinding("sess-fp", "sess-fp", null);
+    await binding.pinCore();
+    const conv = state.ensureConversation("sess-fp", null);
+    const mirrorOf = (key: string, row: { agentId?: string | null } | undefined) =>
+      getSessionStorage(key, "sess-fp", row?.agentId ?? null).mirror;
+    captureAppend(conv.key, claudeRow("u1", null, "one") as never, mirrorOf);
+    captureAppend(conv.key, claudeRow("u2", "u1", "two") as never, mirrorOf);
+    captureAppend(conv.key, claudeRow("u3", "u2", "three") as never, mirrorOf);
+    const deps = binding.commandDeps({ confirm: async () => false, checkThenServe: async () => {} });
+    const gap = binding.branch();
+    expect(deps.observerSplitAfter(gap).size).toBe(0); // no fork in the session yet
+    // a fork of this session buds off at u2
+    const spawnRow = {
+      uuid: "aS",
+      parentUuid: "u2",
+      message: { type: "assistant", content: [{ type: "tool_use", id: "toolu_S", name: "Agent", input: {} }] },
+    };
+    const rows = [...gap.map((e) => ({ uuid: e.id, parentUuid: null, row: {} })), { ...spawnRow, row: spawnRow }];
+    await detectFork("sess-fp|f1", "toolu_S", {
+      candidates: () => [
+        {
+          key: "sess-fp",
+          agentId: null,
+          source: {
+            arrivalOrder: () => rows.map((r) => r.uuid),
+            rowByUuid: (u: string) => rows.find((r) => r.uuid === u) as never,
+          },
+        },
+      ],
+      transcriptPath: null,
+      readText: async () => {
+        throw new Error("ENOENT");
+      },
+      after: () => {},
+      cutBase: () => ({ kind: "none", reason: "not under test" }),
+      persist: async () => {},
+    });
+    expect([...deps.observerSplitAfter(gap)]).toEqual(["u2"]);
+    // a gap past the fork point cuts nothing
+    expect(deps.observerSplitAfter(gap.slice(2)).size).toBe(0);
+  });
+
   test("pinCore resolves the conversation's handle; branch/leafId read the capture cache", async () => {
     const binding = getBinding("sess-b", "sess-b", null);
     const handle = await binding.pinCore();
@@ -605,6 +650,35 @@ describe("bind — every built stage-run input wires the unit-commit flush seam"
     expect(scans).toBeGreaterThanOrEqual(4);
     // a constructor without its drain = a stage run whose buffer only reaches
     // the disk at some unrelated boundary — the unit-commit contract forbids it
+    expect(suspects).toEqual([]);
+  });
+});
+
+describe("bind — every Observer run cuts its gap at the session's fork points", () => {
+  test("every await runObserver({ input literal in bind.ts carries splitAfter", () => {
+    const text = readFileSync(path.resolve(__dirname, "../../host/runs/bind.ts"), "utf8");
+    const suspects: string[] = [];
+    let scans = 0;
+    for (const m of text.matchAll(/await runObserver\(\{/g)) {
+      scans += 1;
+      const open = (m.index ?? 0) + m[0].length - 1;
+      let depth = 0;
+      let end = -1;
+      for (let i = open; i < text.length; i += 1) {
+        if (text[i] === "{") depth += 1;
+        else if (text[i] === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            end = i;
+            break;
+          }
+        }
+      }
+      const body = end === -1 ? "" : text.slice(open, end + 1);
+      if (!body.includes("splitAfter: observerSplitAfter(")) suspects.push(`runObserver at offset ${String(m.index)}`);
+    }
+    // the trigger, compaction and command runs
+    expect(scans).toBe(3);
     expect(suspects).toEqual([]);
   });
 });

@@ -118,6 +118,7 @@ async function makeReobserveDeps(sessionId: string): Promise<ReobserveRig> {
     acquireOrSkipObserve: acquire,
     runReuseRebuild: async () => {},
     runObserver,
+    observerSplitAfter: () => new Set(),
     runBuilder,
     onLaunched: (p) => launched.push(p),
   };

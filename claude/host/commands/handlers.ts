@@ -77,6 +77,9 @@ export interface OwlCommandDeps {
    *  reobserve scan's fallback for observation intervals whose endpoints
    *  fell off the served branch. Absent: the plain shared scan. */
   mirrorIndexOf?: (uuid: string) => number | null;
+  /** The gap entries a fork point follows — the cuts the Observer run makes
+   *  (the repair plan counts its chunks with the same cuts). */
+  observerSplitAfter: (unobserved: readonly SessionEntry[]) => ReadonlySet<string>;
   /** Void the graph + observations for a full re-observe (plain rescan). */
   resetGraphForRescan: () => void;
   /** Fire-and-forget the turn-boundary trigger chain (plain rescan's
@@ -400,7 +403,9 @@ export async function runOwlReobserve(_args: string, deps: OwlCommandDeps): Prom
   // reports its chunks against the grand total (pre-computed with the exact
   // chunking the runs use), so the widget carries a single done/total progress
   // instead of per-range batches that flash 1/1 on fragmented holes.
-  const chunkCounts = ranges.map((range) => planObserverChunkCount(range.entries, deps.getSettings()));
+  const chunkCounts = ranges.map((range) =>
+    planObserverChunkCount(range.entries, deps.getSettings(), deps.observerSplitAfter(range.entries)),
+  );
   const repairTotal = chunkCounts.reduce((sum, count) => sum + count, 0);
   let offset = 0;
   const launch = (async () => {

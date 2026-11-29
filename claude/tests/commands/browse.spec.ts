@@ -49,6 +49,7 @@ async function makeDeps(sessionId: string, seedGoal = true) {
     acquireOrSkipObserve: () => null,
     runReuseRebuild: async () => {},
     runObserver: async () => {},
+    observerSplitAfter: () => new Set(),
     runBuilder: async () => {},
   };
   return { rig, deps, notified, checkThenServe, pinCore, setEnabled: (v: boolean) => (enabled = v) };

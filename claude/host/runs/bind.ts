@@ -63,7 +63,8 @@ import { type CoreHandle, getCore } from "../core-instances.js";
 import type { StageDumpLocation } from "../dumps/module.js";
 import * as bridge from "../engine-bridge.js";
 import { partsDirOf } from "../fork/base.js";
-import { forkBaseFor } from "../fork/registry.js";
+import { forkBaseFor, forkPointsOf } from "../fork/registry.js";
+import { splitAfterIds } from "../fork/segments.js";
 import { type ConfirmFn, makeNotifyAdapter } from "../notify/adapter.js";
 import { checkpointService } from "../rewind/checkpoint-service.js";
 import { getInstalledSettingsHandle, PORT_DEFAULTS_CONFIG } from "../settings/consumer.js";
@@ -343,6 +344,44 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
     return out;
   };
 
+  // The branch rows = the durable mirror (arrival order — the backfill's rows
+  // included, so a restarted process sees the full history) overlaid with the
+  // capture cache's not-yet-flushed rows. The cache ALONE would hand a
+  // post-restart compaction an empty branch: the kept-tail cut could not map,
+  // tail thinking could not be collected.
+  const branchRows = (): ClaudeRow[] => {
+    // rewind-aware: rows the reconciliation marked DEAD never re-enter the
+    // served branch — the observer's re-observe scope (a rescan after a
+    // rewind) and the compaction context both stay on the live branch; the
+    // mirror itself keeps every row (chronological order)
+    const dead = checkpointService().deadRowsFor(key);
+    const seen = new Set<string>();
+    const rows: ClaudeRow[] = [];
+    for (const row of mirrorRows()) {
+      seen.add(row.uuid);
+      if (!dead.has(row.uuid)) rows.push(row);
+    }
+    const cap = getCapture(key);
+    if (cap !== undefined) {
+      for (const row of cap.rowCache.values()) {
+        if (!seen.has(row.uuid) && !dead.has(row.uuid)) rows.push(row);
+      }
+    }
+    return rows;
+  };
+
+  /** The gap entries a fork point of the session follows (the Observer cuts
+   *  its gap after each — no chunk straddles a fork point). */
+  const observerSplitAfter = (unobserved: readonly SessionEntry[]): ReadonlySet<string> => {
+    const points = forkPointsOf(sessionId);
+    if (points.size === 0 || unobserved.length === 0) return new Set<string>();
+    return splitAfterIds(
+      unobserved.map((entry) => entry.id),
+      branchRows().map((row) => row.uuid),
+      points,
+    );
+  };
+
   let pinnedGraph: GraphShape = new SessionOwlGraph({
     nodes: new Map(),
     observations: new Map(),
@@ -538,6 +577,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
         store: (await preparedCtx()).ctx,
         settings: settings(),
         unobserved: unobserved ?? [],
+        splitAfter: observerSplitAfter(unobserved ?? []),
         signal,
         maybeBuild,
         widget,
@@ -621,31 +661,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
     },
     observerFrontier: () => pinnedStoreView?.observerFrontier ?? null,
     observationCoverages: () => pinnedStoreView?.observationCoverages ?? null,
-    // The branch = the durable mirror (arrival order — the backfill's rows
-    // included, so a restarted process sees the full history) overlaid with
-    // the capture cache's not-yet-flushed rows. The cache ALONE would hand a
-    // post-restart compaction an empty branch: the kept-tail cut could not
-    // map, tail thinking could not be collected.
-    branch: () => {
-      // rewind-aware: rows the reconciliation marked DEAD never re-enter the
-      // served branch — the observer's re-observe scope (a rescan
-      // after a rewind) and the compaction context both stay on the live
-      // branch; the mirror itself keeps every row (chronological order)
-      const dead = checkpointService().deadRowsFor(key);
-      const seen = new Set<string>();
-      const rows: ClaudeRow[] = [];
-      for (const row of mirrorRows()) {
-        seen.add(row.uuid);
-        if (!dead.has(row.uuid)) rows.push(row);
-      }
-      const cap = getCapture(key);
-      if (cap !== undefined) {
-        for (const row of cap.rowCache.values()) {
-          if (!seen.has(row.uuid) && !dead.has(row.uuid)) rows.push(row);
-        }
-      }
-      return groupRows(rows);
-    },
+    branch: () => groupRows(branchRows()),
     leafId: () => {
       const entries = entriesForCache(key);
       return entries.length === 0 ? null : (entries[entries.length - 1] as SessionEntry).id;
@@ -681,6 +697,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
             store: (await preparedCtx()).ctx,
             settings: liveSettings,
             unobserved,
+            splitAfter: observerSplitAfter(unobserved),
             signal,
             widget,
             notify,
@@ -839,6 +856,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
           return pos === undefined ? null : pos;
         };
       })(),
+      observerSplitAfter,
       resetGraphForRescan: () => {
         if (resolvedCtx === null || pinnedHandle === null) {
           throw new Error(`binding ${key}: resetGraphForRescan() before the first pin`);
@@ -903,6 +921,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
           store: (await preparedCtx()).ctx,
           settings: settings(),
           unobserved,
+          splitAfter: observerSplitAfter(unobserved),
           signal,
           widget,
           notify,

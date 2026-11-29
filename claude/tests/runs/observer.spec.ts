@@ -12,7 +12,7 @@ import { buildChunks } from "../../core/src/format/chunk.js";
 import { clearDetailsCache } from "../../core/src/format/details.js";
 import { resetForNewSession } from "../../core/src/store/graph-store.js";
 import { _resetCoreInstances } from "../../host/core-instances.js";
-import { runObserver } from "../../host/runs/observer.js";
+import { planObserverChunkCount, runObserver } from "../../host/runs/observer.js";
 import { NO_OP_WIDGET, type StageWidget } from "../../host/runs/seams.js";
 import { StageModelError } from "../../host/runs/stage-errors.js";
 import { clearAllStageRuns, markContextBudgetHit, type StageRunState } from "../../host/stage/runs.js";
@@ -960,5 +960,57 @@ describe("runObserver — duplicate re-send protection", () => {
     // ...while NOTHING persisted from the voided pass
     expect(branchCustoms(rig, "session-owl.observation")).toHaveLength(0);
     expect(rig.core.store.getGraphStore().observerFrontier).toBeNull();
+  });
+});
+
+describe("runObserver — fork-point segments", () => {
+  // a threshold no gap here reaches: without a cut the whole gap is ONE chunk
+  const WHOLE = { ...SETTINGS, observerThresholdTokens: 100_000 };
+  const tail = () => [msgEntry("t1", `shared ${PAD}`, "user"), msgEntry("t2", `shared ${PAD}`, "user")];
+
+  /** Every chunk's coverage range, in order (a 0-record chunk persists its range too). */
+  async function chunkRanges(sessionId: string, gap: SessionEntry[], splitAfter?: ReadonlySet<string>) {
+    const r = await rigUp(sessionId, gap, true);
+    const fx = makeRunner([async () => ({})]);
+    await runObserver({
+      core: r.core,
+      store: r.store,
+      settings: WHOLE,
+      unobserved: gap,
+      splitAfter,
+      signal: new AbortController().signal,
+      widget: NO_OP_WIDGET,
+      notify: () => {},
+      runStageFn: fx.runner,
+    });
+    return branchCustoms(r, "session-owl.observation").map((o) => [o.coversFromId, o.coversUpToId]);
+  }
+
+  test("no chunk straddles a fork point; the stretch the fork shares with its parent chunks the same in both", async () => {
+    const parentGap = [...tail(), msgEntry("p3", `parent's own ${PAD}`, "user")];
+    const forkGap = [...tail(), msgEntry("f3", `fork's own ${PAD}`, "user")];
+    const point = new Set(["t2"]);
+    const parent = await chunkRanges("obs-fork-parent", parentGap, point);
+    const fork = await chunkRanges("obs-fork-child", forkGap, point);
+    expect(parent).toEqual([
+      ["t1", "t2"],
+      ["p3", "p3"],
+    ]);
+    expect(fork).toEqual([
+      ["t1", "t2"],
+      ["f3", "f3"],
+    ]);
+  });
+
+  test("no cut: the gap chunks as a whole, unchanged", async () => {
+    const gap = [...tail(), msgEntry("p3", `parent's own ${PAD}`, "user")];
+    expect(await chunkRanges("obs-fork-none", gap)).toEqual([["t1", "p3"]]);
+    expect(await chunkRanges("obs-fork-empty", gap, new Set())).toEqual([["t1", "p3"]]);
+  });
+
+  test("the repair plan counts the chunks the run makes with the same cuts", () => {
+    const gap = [...tail(), msgEntry("p3", `parent's own ${PAD}`, "user")];
+    expect(planObserverChunkCount(gap, WHOLE, new Set())).toBe(1);
+    expect(planObserverChunkCount(gap, WHOLE, new Set(["t2"]))).toBe(2);
   });
 });

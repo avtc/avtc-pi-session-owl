@@ -69,6 +69,7 @@ import {
   type StageDumpLocation,
   stageDumpHeader,
 } from "../dumps/module.js";
+import { segmentsAfter } from "../fork/segments.js";
 import { errDetail, sayError } from "../log/err-detail.js";
 import { recordDumpSection } from "../stage/dumps.js";
 import {
@@ -103,6 +104,8 @@ const WIDGET_STAGE = "observe" as const;
 const OBSERVER_NO_PROGRESS_TURNS = 5;
 const NO_SOURCE_ENTRY: SessionEntry | undefined = undefined;
 const EMPTY_GAP = 0;
+/** No fork point follows any gap entry: the gap chunks whole. */
+const NO_SPLIT: ReadonlySet<string> = new Set();
 const EMPTY_RECORDS = 0;
 
 /** A captured observation (validated; before id/timestamp/wrap assignment). */
@@ -271,12 +274,9 @@ function makeRecordExecutor(
 
 // --- run input -------------------------------------------------------------
 
-/** Input to `runObserver`. The run honors `signal` only — the caller owns the
- *  run-lock (the background trigger releases in its IIFE; compaction holds).
- *  `core` is the conversation's handle (getCore resolved BEFORE the lock). */
-/** The Observer's chunk plan options — exported so a multi-run repair
- *  (re-observe) can pre-compute its cumulative chunk window with the exact
- *  chunking its runs use. */
+/** The Observer's chunk plan options — shared by the run and the repair plan
+ *  (re-observe pre-computes its cumulative chunk window with the exact
+ *  chunking its runs use). */
 function observerChunkOptions(settings: SessionOwlConfig): ChunkOptions {
   return {
     tokenThreshold: settings.observerThresholdTokens,
@@ -289,18 +289,41 @@ function observerChunkOptions(settings: SessionOwlConfig): ChunkOptions {
   };
 }
 
-/** The chunk count a run over `unobserved` will produce (own synthetic rows
- *  excluded) — the repair plan's per-range contribution to the grand total. */
-export function planObserverChunkCount(unobserved: SessionEntry[], settings: SessionOwlConfig): number {
-  return buildChunks(unobserved.filter(notOwnSyntheticRow), observerChunkOptions(settings)).length;
+/** The gap's chunks: each fork-point segment chunks on its own (no chunk
+ *  straddles a fork point), owl's own synthetic rows excluded. */
+function observerChunksOf(
+  unobserved: readonly SessionEntry[],
+  settings: SessionOwlConfig,
+  splitAfter: ReadonlySet<string>,
+): RenderedChunk[] {
+  const options = observerChunkOptions(settings);
+  return segmentsAfter(unobserved, splitAfter).flatMap((segment) =>
+    buildChunks(segment.filter(notOwnSyntheticRow), options),
+  );
 }
 
+/** The chunk count a run over `unobserved` will produce — the repair plan's
+ *  per-range contribution to the grand total. */
+export function planObserverChunkCount(
+  unobserved: SessionEntry[],
+  settings: SessionOwlConfig,
+  splitAfter: ReadonlySet<string>,
+): number {
+  return observerChunksOf(unobserved, settings, splitAfter).length;
+}
+
+/** Input to `runObserver`. The run honors `signal` only — the caller owns the
+ *  run-lock (the background trigger releases in its IIFE; compaction holds).
+ *  `core` is the conversation's handle (getCore resolved BEFORE the lock). */
 export interface ObserverRunInput {
   core: StageCore;
   store: StoreContext;
   settings: SessionOwlConfig;
   /** The unobserved renderable entries (the gap to cover this run). */
   unobserved: SessionEntry[];
+  /** The gap entries a fork point follows: the gap is cut after each, so no
+   *  chunk straddles a fork point (default: no cut). */
+  splitAfter?: ReadonlySet<string>;
   /** Abort signal (the caller's per-run controller). */
   signal: AbortSignal;
   /** The widget controller (opens the observe stage + drives the batch). */
@@ -392,14 +415,13 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
   const core = input.core as CoreHandle;
   const model = input.settings.observerModel ?? input.settings.defaultModel;
 
-  const chunkOptions = observerChunkOptions(input.settings);
   // owl's OWN synthetic rows never enter a chunk: the compaction summary is
   // the graph's own render and the attributed-reasoning row copies pre-cut
   // thinking that was observed before the compaction — both are by
   // construction already-observed material (their fixed lead-ins are the
   // discriminator; owl authored both texts).
   const observable = input.unobserved.filter(notOwnSyntheticRow);
-  const chunks = buildChunks(observable, chunkOptions);
+  const chunks = observerChunksOf(input.unobserved, input.settings, input.splitAfter ?? NO_SPLIT);
 
   const entryById = new Map<string, SessionEntry>();
   for (const entry of observable) entryById.set(entry.id, entry);

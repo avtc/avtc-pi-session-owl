@@ -17,6 +17,7 @@ import {
   detectFork,
   FORK_REF_RETRY_MS,
   forkGate,
+  forkPointsOf,
   forkStateOf,
   isForkPending,
   releaseFork,
@@ -257,5 +258,24 @@ describe("fork registry — the base cut at the fork point", () => {
     await settleMicrotasks();
     expect(state.status).toBe("ready");
     expect(forkStateOf("s|f1")?.status).toBe("ready");
+  });
+});
+
+describe("fork registry — the session's fork points", () => {
+  test("a detected fork's point is known to its session and outlives the fork's handoff", async () => {
+    await detectFork("s|f1", "toolu_X", deps(io));
+    expect([...forkPointsOf("s")]).toEqual(["r1"]);
+    expect(forkPointsOf("other").size).toBe(0);
+    releaseFork("s|f1");
+    expect([...forkPointsOf("s")]).toEqual(["r1"]);
+    _resetForks(); // session end
+    expect(forkPointsOf("s").size).toBe(0);
+  });
+
+  test("a fork whose base cannot be cut still branches at its point", async () => {
+    io.cut = () => ({ kind: "none", reason: "the parent is gone" });
+    await detectFork("s|f1", "toolu_X", deps(io));
+    expect(forkStateOf("s|f1")?.status).toBe("unavailable");
+    expect([...forkPointsOf("s")]).toEqual(["r1"]);
   });
 });

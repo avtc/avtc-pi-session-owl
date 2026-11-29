@@ -73,6 +73,7 @@ async function makeRescanDeps(sessionId: string, observations = 0): Promise<Resc
     acquireOrSkipObserve: () => null,
     runReuseRebuild: reuseRebuild,
     runObserver: async () => {},
+    observerSplitAfter: () => new Set(),
     runBuilder: async () => {},
     onLaunched: (p) => launched.push(p),
   };

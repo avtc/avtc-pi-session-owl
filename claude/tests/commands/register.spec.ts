@@ -38,6 +38,7 @@ async function makeDispatchDeps(sessionId: string) {
     acquireOrSkipObserve: () => null,
     runReuseRebuild: async () => {},
     runObserver: async () => {},
+    observerSplitAfter: () => new Set(),
     runBuilder: async () => {},
   };
   return { deps, notified };

@@ -43,7 +43,9 @@ import {
 // session end; a resumed fork restores its base from its descriptor (PENDING
 // meanwhile), cutting its parent's served state with the descriptor's mark —
 // from the parent's memory when it is loaded, else from its directory (a
-// parent fork's own base restored the same way, one level up).
+// parent fork's own base restored the same way, one level up). Every detected
+// or restored fork's point stays known to its session until session end: the
+// session's conversations cut their Observer gaps there.
 
 /** `toolUseId` is null for a base restored from its descriptor. */
 export type ForkState =
@@ -92,6 +94,28 @@ const notForks = new Set<string>();
 const restores = new Map<string, Promise<ForkBase | null>>();
 /** Callers waiting for a fork's entry to change. */
 const waiters = new Map<string, Array<() => void>>();
+/** Per session: each known fork's point (fork key → parentLastUuid). A point
+ *  outlives its fork's handoff — the session's other conversations keep
+ *  cutting their Observer gaps at it — and goes at session end. */
+const familyPoints = new Map<string, Map<string, string>>();
+const KEY_SEPARATOR = "|";
+
+function sessionOfKey(key: string): string {
+  const bar = key.indexOf(KEY_SEPARATOR);
+  return bar < 0 ? key : key.slice(0, bar);
+}
+
+function noteForkPoint(key: string, point: ForkPoint): void {
+  const sessionId = sessionOfKey(key);
+  const points = familyPoints.get(sessionId) ?? new Map<string, string>();
+  points.set(key, point.parentLastUuid);
+  familyPoints.set(sessionId, points);
+}
+
+/** The fork points known in a session (detected or restored forks). */
+export function forkPointsOf(sessionId: string): ReadonlySet<string> {
+  return new Set(familyPoints.get(sessionId)?.values() ?? []);
+}
 
 function wake(key: string): void {
   const list = waiters.get(key);
@@ -170,6 +194,7 @@ function settle(key: string, toolUseId: string, point: ForkPoint, deps: ForkDete
     );
   }
   log.info(`fork: detected key=${key} ${describe(point)}`);
+  noteForkPoint(key, point);
   const cut = deps.cutBase(point);
   if (cut.kind === "none") return unavailable(key, toolUseId, cut.reason);
   if (cut.kind === "ready") return ready(key, toolUseId, point, cut.base, deps);
@@ -369,6 +394,7 @@ async function restore(key: string, files: ForkStoreFiles): Promise<ForkBase | n
   };
   const pending: ForkState = { status: "pending", toolUseId: null, point, rows: null };
   setState(key, pending);
+  noteForkPoint(key, point);
   log.info(`fork: restoring key=${key} ${describe(point)}`);
   let restored: Restored;
   try {
@@ -561,8 +587,9 @@ export function releaseFork(key: string): void {
   wake(key);
 }
 
-/** Drop every fork's registry entry (session end). */
+/** Drop every fork's registry entry and every known fork point (session end). */
 export function releaseAllForks(): void {
+  familyPoints.clear();
   forks.clear();
   gates.clear();
   notForks.clear();

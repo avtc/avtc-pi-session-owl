@@ -41,6 +41,7 @@ async function makeShellDeps(sessionId: string) {
     acquireOrSkipObserve: () => null,
     runReuseRebuild: async () => {},
     runObserver: async () => {},
+    observerSplitAfter: () => new Set(),
     runBuilder: async () => {},
   };
   return { deps, notified, setEnabled: (v: boolean) => (enabled = v) };

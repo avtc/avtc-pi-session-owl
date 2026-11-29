@@ -11,7 +11,14 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import { O_INITIAL_PROMPT } from "../../core/src/types.js";
 import { FORK_BASE_FILENAME, type ForkBase, partsDirOf } from "../../host/fork/base.js";
-import { detectFork, forkBaseFor, forkStateOf, releaseFork } from "../../host/fork/registry.js";
+import {
+  _resetForks,
+  detectFork,
+  forkBaseFor,
+  forkPointsOf,
+  forkStateOf,
+  releaseFork,
+} from "../../host/fork/registry.js";
 import { getBinding } from "../../host/runs/bind.js";
 import * as hostState from "../../host/state.js";
 import { getSessionStorage, peekSessionStorage } from "../../host/storage/session-storage.js";
@@ -124,6 +131,17 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
     const restored = await forkBaseFor(key, filesOf(key));
     expect(served(restored)).toEqual(detected);
     expect(forkStateOf(key)).toMatchObject({ status: "ready", toolUseId: null, point: { basis: "descriptor" } });
+  });
+
+  test("a restored fork's point is known to its session again (an empty registry after a restart)", async () => {
+    const key = await forkFamily("sess-r7", "fp");
+    const point = readyBase(key).parentLastUuid;
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fp" });
+    await handoff("sess-r7", "fp");
+    _resetForks();
+    expect(forkPointsOf("sess-r7").size).toBe(0);
+    await forkBaseFor(key, filesOf(key));
+    expect([...forkPointsOf("sess-r7")]).toEqual([point]);
   });
 
   test("the parent's context not loaded: restored from its directory (with its unflushed rows), the same base", async () => {
