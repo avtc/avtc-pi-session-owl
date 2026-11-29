@@ -88,6 +88,7 @@ import {
   setOwnSummaries,
 } from "../storage/summary-identity.js";
 import { makeTodoBridge } from "../todo/bridge-consumer.js";
+import { transcriptPathNow } from "../transcript-location.js";
 import { makeTriggerCtx, windowFor } from "../triggers/context.js";
 import { evaluateAndLaunch, type TriggerHostDeps, type TriggerRuns } from "../triggers/eval.js";
 import { acquireForCompaction, acquireForExtract, acquireOrSkip } from "../triggers/run-locks.js";
@@ -246,7 +247,8 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
         runAnchor: storage.runAnchor,
         ...(base !== null ? { inherited: inheritedOf(base) } : {}),
         fs: storage.fs,
-        transcriptPath: isMainLoop ? state.getCurrentTranscriptPath() : null,
+        // a session that entered a worktree had its transcript moved with it
+        transcriptPath: isMainLoop ? await transcriptPathNow(sessionId) : null,
         compactMirror: async () => {
           if (!isMainLoop) return false;
           try {

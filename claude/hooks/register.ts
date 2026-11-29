@@ -120,6 +120,7 @@ import { launchGoalExtract, registerGoalExtractLauncher } from "../host/start/go
 import { runLedgerHeal } from "../host/start/ledger-heal.js";
 import { corePendingEvaluator } from "../host/start/pending.js";
 import { detailsWarmPending, markDetailsWarmDone, markDetailsWarmPending } from "../host/start/readiness.js";
+import { followMovedTranscript } from "../host/transcript-location.js";
 
 /** The band's not-ready line: the store read and the details warm are still
  *  in flight — the owl draws its loading state instead of the store line. */
@@ -1522,19 +1523,25 @@ function ensureLiveChain($: any, sessionId: string): LiveChainProcessor {
     logLine: (line: string) => log.info(line),
   });
   let lastStatSize: number | null = null;
+  const statOf = async (path: string): Promise<number | null> => {
+    try {
+      const st = (await bridge.currentServices().fsStat(path)) as { size?: unknown } | null;
+      return st !== null && typeof st.size === "number" ? st.size : null;
+    } catch (err) {
+      log.warn(`live chain stat failed: ${errText(err)}`);
+      return null;
+    }
+  };
   liveChain = new LiveChainProcessor({
     statSize: async () => {
       const path = state.getCurrentTranscriptPath();
       if (path === null) return null;
-      try {
-        const st = (await bridge.currentServices().fsStat(path)) as { size?: unknown } | null;
-        lastStatSize = st !== null && typeof st.size === "number" ? st.size : null;
-        return lastStatSize;
-      } catch (err) {
-        log.warn(`live chain stat failed: ${errText(err)}`);
-        lastStatSize = null;
-        return null;
-      }
+      lastStatSize = await statOf(path);
+      if (lastStatSize !== null) return lastStatSize;
+      // the session entered a worktree: its transcript moved with it
+      const moved = await followMovedTranscript(sessionId, path);
+      if (moved !== null) lastStatSize = await statOf(moved);
+      return lastStatSize;
     },
     readTail: (maxRows) => {
       const path = state.getCurrentTranscriptPath();

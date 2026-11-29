@@ -444,6 +444,10 @@ export function createHarness() {
       root: "/owl",
     },
     fsRead: async (p: string) => files.get(p),
+    /** Remove a file from the fake disk (a move's source side). */
+    fsRemove: (p: string) => {
+      files.delete(p);
+    },
     processRuns,
     sessionCompacts,
     promptSubmits,
