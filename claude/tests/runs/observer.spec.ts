@@ -12,6 +12,7 @@ import { buildChunks } from "../../core/src/format/chunk.js";
 import { clearDetailsCache } from "../../core/src/format/details.js";
 import { resetForNewSession } from "../../core/src/store/graph-store.js";
 import { _resetCoreInstances } from "../../host/core-instances.js";
+import type { FamilyObservations } from "../../host/fork/reuse.js";
 import { planObserverChunkCount, runObserver } from "../../host/runs/observer.js";
 import { NO_OP_WIDGET, type StageWidget } from "../../host/runs/seams.js";
 import { StageModelError } from "../../host/runs/stage-errors.js";
@@ -1012,5 +1013,127 @@ describe("runObserver — fork-point segments", () => {
     const gap = [...tail(), msgEntry("p3", `parent's own ${PAD}`, "user")];
     expect(planObserverChunkCount(gap, WHOLE, new Set())).toBe(1);
     expect(planObserverChunkCount(gap, WHOLE, new Set(["t2"]))).toBe(2);
+  });
+});
+
+describe("runObserver — the family's observations of a shared stretch", () => {
+  // one chunk per segment: the shared tail, then the conversation's own entry
+  const WHOLE = { ...SETTINGS, observerThresholdTokens: 100_000 };
+  const gap = () => [
+    msgEntry("t1", `shared ${PAD}`, "user"),
+    msgEntry("t2", `shared ${PAD}`, "user"),
+    msgEntry("p3", `own ${PAD}`, "user"),
+  ];
+  const SHARED = new Set(["t2"]);
+  const sourceRecord = {
+    id: "o99",
+    summary: "the parent saw the tail",
+    importance: "high",
+    sourceEntryIds: ["t1", "t2"],
+    timestamp: "2026-11-29T00:00:00.000Z",
+    parentNode: "n42",
+  };
+  const familyWith = (from: string, upTo: string, records: unknown[]): FamilyObservations =>
+    new Map([
+      [
+        from,
+        [
+          {
+            from: "sess-parent",
+            entry: { coversFromId: from, coversUpToId: upTo, records: records as never, tokenCount: 9 },
+          },
+        ],
+      ],
+    ]);
+
+  /** One run over the gap; `cites` = the entry each model call records, in
+   *  chunk order. */
+  async function observe(
+    sessionId: string,
+    splitAfter: ReadonlySet<string>,
+    familyObservations: () => Promise<FamilyObservations>,
+    cites: string[],
+  ) {
+    const r = await rigUp(sessionId, gap(), true);
+    const fx = makeRunner(cites.map((id) => recordsIds([id])));
+    const widget = recorderWidget();
+    await runObserver({
+      core: r.core,
+      store: r.store,
+      settings: WHOLE,
+      unobserved: gap(),
+      splitAfter,
+      familyObservations,
+      signal: new AbortController().signal,
+      widget,
+      runStageFn: fx.runner,
+    });
+    const coverage = branchCustoms(r, "session-owl.observation") as Array<{
+      coversFromId: string;
+      coversUpToId: string;
+      records: Array<{ id: string; summary: string; parentNode: string; sourceEntryIds: string[] }>;
+    }>;
+    return { r, fx, widget, coverage };
+  }
+
+  test("a shared segment imports the family's whole entry with fresh ids — no model call for it; the rest is observed", async () => {
+    const { r, fx, widget, coverage } = await observe(
+      "obs-reuse",
+      SHARED,
+      async () => familyWith("t1", "t2", [sourceRecord]),
+      ["p3"],
+    );
+    expect(fx.calls).toHaveLength(1);
+    expect(JSON.stringify(fx.calls[0]?.messages)).toContain("own");
+    expect(JSON.stringify(fx.calls[0]?.messages)).not.toContain("shared");
+    expect(coverage.map((c) => [c.coversFromId, c.coversUpToId])).toEqual([
+      ["t1", "t2"],
+      ["p3", "p3"],
+    ]);
+    const imported = coverage[0]?.records[0];
+    expect(imported).toMatchObject({ summary: "the parent saw the tail", sourceEntryIds: ["t1", "t2"] });
+    expect(imported?.id).not.toBe("o99");
+    const wrapper = r.core.store.getGraphStore().graph.nodes.get(imported?.parentNode as never);
+    expect(wrapper).toMatchObject({ summary: "the parent saw the tail", importance: "high", state: "new" });
+    expect(r.core.store.getGraphStore().observerFrontier).toBe("p3");
+    const lines = widget.calls.filter((c) => c.startsWith("start:observe:") || c.startsWith("batch:"));
+    expect(lines).toEqual(['start:observe:{"batch":{"done":0,"total":2}}', "batch:1/2", "batch:2/2"]);
+  });
+
+  test("a family member's empty verdict imports as the empty verdict", async () => {
+    const { fx, coverage } = await observe("obs-reuse-empty", SHARED, async () => familyWith("t1", "t2", []), ["p3"]);
+    expect(fx.calls).toHaveLength(1);
+    expect(coverage[0]).toMatchObject({ coversFromId: "t1", coversUpToId: "t2", records: [] });
+  });
+
+  test("the conversation's own stretch never imports — even an entry matching it", async () => {
+    const { fx, coverage } = await observe(
+      "obs-reuse-own",
+      SHARED,
+      async () => familyWith("p3", "p3", [{ ...sourceRecord, sourceEntryIds: ["p3"] }]),
+      ["t1", "p3"],
+    );
+    expect(fx.calls).toHaveLength(2);
+    expect(coverage.map((c) => c.records[0]?.summary)).toEqual(["obs of t1", "obs of p3"]);
+  });
+
+  test("the family is read only when the gap has a shared segment; a failed read observes every stretch", async () => {
+    const family = vi.fn(async () => familyWith("t1", "t2", [sourceRecord]));
+    const own = await observe("obs-reuse-none", new Set(), family, ["t1"]);
+    expect(family).not.toHaveBeenCalled();
+    expect(own.fx.calls).toHaveLength(1);
+    const failed = await observe(
+      "obs-reuse-fail",
+      SHARED,
+      async () => {
+        throw new Error("unreadable");
+      },
+      ["t1", "p3"],
+    );
+    expect(failed.fx.calls).toHaveLength(2);
+    expect(failed.coverage.map((c) => [c.coversFromId, c.coversUpToId])).toEqual([
+      ["t1", "t2"],
+      ["p3", "p3"],
+    ]);
   });
 });

@@ -117,6 +117,11 @@ export function forkPointsOf(sessionId: string): ReadonlySet<string> {
   return new Set(familyPoints.get(sessionId)?.values() ?? []);
 }
 
+/** The conversation keys of a session's known forks. */
+export function forkKeysOf(sessionId: string): readonly string[] {
+  return [...(familyPoints.get(sessionId)?.keys() ?? [])];
+}
+
 function wake(key: string): void {
   const list = waiters.get(key);
   if (list === undefined) return;

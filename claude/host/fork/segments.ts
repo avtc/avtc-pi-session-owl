@@ -11,11 +11,13 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 /**
- * The gap entries to cut after: for every fork point on the branch, the gap's
- * last entry at or before the point's row. An entry's id is its first row's
- * uuid, so a point row that yields no entry of its own still cuts after the
- * entry before it. A point before the gap's first entry cuts nothing, and
- * neither does a cut after the gap's last entry.
+ * The gap entries a fork point follows: for every fork point on the branch,
+ * the gap's last entry at or before the point's row. An entry's id is its
+ * first row's uuid, so a point row that yields no entry of its own still
+ * follows the entry before it. A point before the gap's first entry follows
+ * none. A segment ending at one of these entries is a stretch the
+ * conversation shares with a family member; the stretch after the last one
+ * is its own.
  */
 export function splitAfterIds(
   gapIds: readonly string[],
@@ -30,11 +32,17 @@ export function splitAfterIds(
     if (inGap.has(rowId)) lastGapEntry = rowId;
     if (points.has(rowId) && lastGapEntry !== null) cuts.add(lastGapEntry);
   }
-  cuts.delete(gapIds[gapIds.length - 1] as string);
   return cuts;
 }
 
-/** The gap in branch order, cut after each entry of `splitAfter`. */
+/** Whether a segment ends where a fork point follows (a shared stretch). */
+export function endsAtFork(segment: readonly SessionEntry[], splitAfter: ReadonlySet<string>): boolean {
+  const last = segment[segment.length - 1];
+  return last !== undefined && splitAfter.has(last.id);
+}
+
+/** The gap in branch order, cut after each entry of `splitAfter` (no segment
+ *  is empty). */
 export function segmentsAfter(entries: readonly SessionEntry[], splitAfter: ReadonlySet<string>): SessionEntry[][] {
   const segments: SessionEntry[][] = [];
   let current: SessionEntry[] = [];

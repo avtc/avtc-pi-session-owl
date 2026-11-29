@@ -64,6 +64,7 @@ import type { StageDumpLocation } from "../dumps/module.js";
 import * as bridge from "../engine-bridge.js";
 import { partsDirOf } from "../fork/base.js";
 import { forkBaseFor, forkPointsOf } from "../fork/registry.js";
+import { type FamilyObservations, familyObservationsOf } from "../fork/reuse.js";
 import { splitAfterIds } from "../fork/segments.js";
 import { type ConfirmFn, makeNotifyAdapter } from "../notify/adapter.js";
 import { checkpointService } from "../rewind/checkpoint-service.js";
@@ -381,6 +382,9 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
       points,
     );
   };
+  /** The observation entries the session's other conversations persisted
+   *  (the Observer imports them over the stretches it shares with them). */
+  const familyObservations = (): Promise<FamilyObservations> => familyObservationsOf(sessionId, key, storage.fs);
 
   let pinnedGraph: GraphShape = new SessionOwlGraph({
     nodes: new Map(),
@@ -578,6 +582,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
         settings: settings(),
         unobserved: unobserved ?? [],
         splitAfter: observerSplitAfter(unobserved ?? []),
+        familyObservations,
         signal,
         maybeBuild,
         widget,
@@ -698,6 +703,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
             settings: liveSettings,
             unobserved,
             splitAfter: observerSplitAfter(unobserved),
+            familyObservations,
             signal,
             widget,
             notify,

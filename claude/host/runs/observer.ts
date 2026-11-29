@@ -25,7 +25,10 @@
 // succeeds (per-chunk durability). A 0-record chunk persists an EMPTY-VERDICT
 // entry covering its range; an aborted chunk persists ZERO records (the abort
 // carries no verdict — the range stays unobserved). The live `enabled` switch
-// is the caller-injected isEnabled (re-read after every block).
+// is the caller-injected isEnabled (re-read after every block). A stretch the
+// conversation shares with its session family first imports the whole
+// observation entries a family member already persisted there — no model
+// call, persisted exactly as an observed chunk's entry.
 
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { SessionOwlConfig } from "../../core/src/config/schema.js";
@@ -33,6 +36,7 @@ import {
   buildChunks,
   type ChunkOptions,
   type RenderedChunk,
+  renderGroups,
   renderStageInputMessages,
 } from "../../core/src/format/chunk.js";
 import { toStoredTimestamp } from "../../core/src/format/render.js";
@@ -69,7 +73,8 @@ import {
   type StageDumpLocation,
   stageDumpHeader,
 } from "../dumps/module.js";
-import { segmentsAfter } from "../fork/segments.js";
+import { type FamilyObservations, NO_FAMILY_OBSERVATIONS, type PlannedImport, planImports } from "../fork/reuse.js";
+import { endsAtFork, segmentsAfter } from "../fork/segments.js";
 import { errDetail, sayError } from "../log/err-detail.js";
 import { recordDumpSection } from "../stage/dumps.js";
 import {
@@ -104,6 +109,7 @@ const WIDGET_STAGE = "observe" as const;
 const OBSERVER_NO_PROGRESS_TURNS = 5;
 const NO_SOURCE_ENTRY: SessionEntry | undefined = undefined;
 const EMPTY_GAP = 0;
+const NONE = 0;
 /** No fork point follows any gap entry: the gap chunks whole. */
 const NO_SPLIT: ReadonlySet<string> = new Set();
 const EMPTY_RECORDS = 0;
@@ -289,27 +295,87 @@ function observerChunkOptions(settings: SessionOwlConfig): ChunkOptions {
   };
 }
 
-/** The gap's chunks: each fork-point segment chunks on its own (no chunk
- *  straddles a fork point), owl's own synthetic rows excluded. */
-function observerChunksOf(
+/** One step of a run: a family member's entry to import, or a chunk to
+ *  observe. */
+type RunUnit =
+  | { readonly kind: "import"; readonly planned: PlannedImport }
+  | { readonly kind: "observe"; readonly chunk: RenderedChunk };
+
+/** The range one persisted observation entry covers. */
+type CoveredRange = Pick<RenderedChunk, "firstEntryId" | "lastEntryId">;
+
+/**
+ * The run's steps in branch order. Each fork-point segment is planned on its
+ * own (no chunk straddles a fork point), owl's own synthetic rows excluded: a
+ * segment the conversation shares with its family first imports the whole
+ * entries the family persisted there, then chunks what is left.
+ */
+function observerUnitsOf(
   unobserved: readonly SessionEntry[],
   settings: SessionOwlConfig,
   splitAfter: ReadonlySet<string>,
-): RenderedChunk[] {
+  family: FamilyObservations,
+): RunUnit[] {
   const options = observerChunkOptions(settings);
-  return segmentsAfter(unobserved, splitAfter).flatMap((segment) =>
-    buildChunks(segment.filter(notOwnSyntheticRow), options),
-  );
+  return segmentsAfter(unobserved, splitAfter).flatMap((segment): RunUnit[] => {
+    const observable = segment.filter(notOwnSyntheticRow);
+    const plan = endsAtFork(segment, splitAfter)
+      ? segmentImports(observable, family, options)
+      : { imports: [], rest: observable };
+    return [
+      ...plan.imports.map((planned) => ({ kind: "import", planned }) as const),
+      ...buildChunks(plan.rest, options).map((chunk) => ({ kind: "observe", chunk }) as const),
+    ];
+  });
+}
+
+/** A shared segment's imports and the entries left to observe after them. */
+function segmentImports(
+  observable: SessionEntry[],
+  family: FamilyObservations,
+  options: ChunkOptions,
+): { imports: readonly PlannedImport[]; rest: SessionEntry[] } {
+  if (family.size === NONE) return { imports: [], rest: observable };
+  const groups = renderGroups(observable, options);
+  const plan = planImports(groups, family);
+  if (plan.imports.length === NONE) return { imports: [], rest: observable };
+  const restIds = new Set(groups.slice(plan.restFrom).flatMap((group) => group.blocks.map((block) => block.entryId)));
+  return { imports: plan.imports, rest: observable.filter((entry) => restIds.has(entry.id)) };
 }
 
 /** The chunk count a run over `unobserved` will produce — the repair plan's
- *  per-range contribution to the grand total. */
+ *  per-range contribution to the grand total (a repair imports nothing). */
 export function planObserverChunkCount(
   unobserved: SessionEntry[],
   settings: SessionOwlConfig,
   splitAfter: ReadonlySet<string>,
 ): number {
-  return observerChunksOf(unobserved, settings, splitAfter).length;
+  return observerUnitsOf(unobserved, settings, splitAfter, NO_FAMILY_OBSERVATIONS).length;
+}
+
+/** The family's observations when the run has a shared segment to import
+ *  into (a failed read imports nothing — every stretch is observed). */
+async function familyFor(input: ObserverRunInput, splitAfter: ReadonlySet<string>): Promise<FamilyObservations> {
+  if (input.familyObservations === undefined) return NO_FAMILY_OBSERVATIONS;
+  if (!input.unobserved.some((entry) => splitAfter.has(entry.id))) return NO_FAMILY_OBSERVATIONS;
+  try {
+    return await input.familyObservations();
+  } catch (cause) {
+    runsLog("observer: the family's observations could not be read — every stretch is observed", cause);
+    return NO_FAMILY_OBSERVATIONS;
+  }
+}
+
+/** The run's file-log line for its imports (none: no line). */
+function logImports(units: readonly RunUnit[]): void {
+  const imports = units.flatMap((unit) => (unit.kind === "import" ? [unit.planned] : []));
+  if (imports.length === NONE) return;
+  const records = imports.reduce((sum, planned) => sum + planned.records.length, EMPTY_RECORDS);
+  const from = [...new Set(imports.map((planned) => planned.from))].join(", ");
+  runsLog(
+    `observer: imports ${imports.length} observation entries (${records} records) from ${from}; ` +
+      `${units.length - imports.length} chunks to observe`,
+  );
 }
 
 /** Input to `runObserver`. The run honors `signal` only — the caller owns the
@@ -324,6 +390,10 @@ export interface ObserverRunInput {
   /** The gap entries a fork point follows: the gap is cut after each, so no
    *  chunk straddles a fork point (default: no cut). */
   splitAfter?: ReadonlySet<string>;
+  /** The observation entries the conversation's family persisted — read once
+   *  per run that has a shared segment, which then imports the whole entries
+   *  it can before observing the rest (default: nothing is imported). */
+  familyObservations?: () => Promise<FamilyObservations>;
   /** Abort signal (the caller's per-run controller). */
   signal: AbortSignal;
   /** The widget controller (opens the observe stage + drives the batch). */
@@ -421,7 +491,11 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
   // construction already-observed material (their fixed lead-ins are the
   // discriminator; owl authored both texts).
   const observable = input.unobserved.filter(notOwnSyntheticRow);
-  const chunks = observerChunksOf(input.unobserved, input.settings, input.splitAfter ?? NO_SPLIT);
+  const splitAfter = input.splitAfter ?? NO_SPLIT;
+  const family = await familyFor(input, splitAfter);
+  if (input.signal.aborted) return;
+  const units = observerUnitsOf(input.unobserved, input.settings, splitAfter, family);
+  logImports(units);
 
   const entryById = new Map<string, SessionEntry>();
   for (const entry of observable) entryById.set(entry.id, entry);
@@ -431,7 +505,7 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
   const localResolver: EntryResolver = (ids) =>
     ids.map((id) => entryById.get(id)).filter((entry): entry is SessionEntry => entry !== undefined);
 
-  const totalChunks = chunks.length;
+  const totalChunks = units.length;
   const batchOffset = input.batchWindow?.offset ?? 0;
   const batchTotal = input.batchWindow?.total ?? totalChunks;
   let stageOpened = false;
@@ -449,6 +523,39 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     chunksSinceFlush = 0;
     if (input.flushLedger !== undefined) await input.flushLedger();
   };
+  /** Persist one covered range: its records wrapped in fresh `new` roots
+   *  (the mid-catch-up Builder may fold after them), or the empty verdict.
+   *  False when the run was aborted meanwhile. */
+  const persistRange = async (range: CoveredRange, records: readonly RecordObservation[]): Promise<boolean> => {
+    // Every await before this one (the model call, the family read) is a
+    // cross-key window: a parallel conversation's event swaps the
+    // process-global core mid-run, and the persist below reads it LIVE —
+    // re-pin this run's key or wrappers mint foreign ids and land in the
+    // wrong graph, and the frontier advances in the wrong store.
+    await reassertCore(core.key);
+    if (records.length === EMPTY_RECORDS) {
+      core.store.appendObservation(store, {
+        coversFromId: range.firstEntryId,
+        coversUpToId: range.lastEntryId,
+        records: [],
+        tokenCount: EMPTY_RECORDS,
+      });
+      await unitFlush(); // the skip marker rides the same unit checkpoints
+      return true;
+    }
+    totalRecords += records.length;
+    persistChunk(core, store, range, records, entryById, localResolver);
+    await unitFlush(); // a unit checkpoint (the drain gathers every 5)
+    input.widget.invalidateRoots();
+    // Mid-catch-up Builder: fold the accumulated `new` roots when the
+    // trigger says so; the stage re-asserts after a built fold.
+    if (input.maybeBuild !== undefined) {
+      const built = await input.maybeBuild();
+      if (input.signal.aborted) return false;
+      if (built) input.widget.startStage(WIDGET_STAGE, { batch: { done: batchOffset + done, total: batchTotal } });
+    }
+    return true;
+  };
   const ledger = makeLedgerHook(WIDGET_STAGE);
   const dumpHandle =
     input.dumps !== undefined && input.dumps !== null && input.settings.debugDumpLimit > 0
@@ -459,8 +566,8 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
   try {
     input.widget.startStage(WIDGET_STAGE, { batch: { done: batchOffset, total: batchTotal } });
     stageOpened = true;
-    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
-      const chunk = chunks[chunkIndex];
+    for (let chunkIndex = 0; chunkIndex < units.length; chunkIndex += 1) {
+      const unit = units[chunkIndex];
       if (input.signal.aborted) return;
       // live master switch: disabling mid-run stops at the next chunk
       // boundary — completed chunks are durable, the tail re-observes later.
@@ -468,6 +575,15 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
         runsLog(`observer: stopping: session-owl disabled (after ${done}/${totalChunks} chunks)`);
         return;
       }
+      // a family member's entry over a shared stretch: written as this
+      // Observer would have written it, no model call
+      if (unit.kind === "import") {
+        done += 1;
+        input.widget.setBatch(batchOffset + done, batchTotal);
+        if (!(await persistRange(unit.planned, unit.planned.records))) return;
+        continue;
+      }
+      const chunk = unit.chunk;
 
       const records: RecordObservation[] = [];
       const toolState: RecordToolState = { attempted: 0, duplicateAbort: false };
@@ -634,35 +750,10 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
           log.info(`observer diagnostics failed AND the error transport refused: ${errDetail(sayErr)}`);
         }
       }
-      if (records.length > EMPTY_RECORDS) {
-        // The LLM await above is a cross-key window: a parallel
-        // conversation's event swaps the process-global core mid-run, and the
-        // mint/apply below reads it LIVE — re-pin this run's key or wrappers
-        // mint foreign ids and land in the wrong graph.
-        await reassertCore(core.key);
-        totalRecords += records.length;
-        persistChunk(core, store, chunk, records, entryById, localResolver);
-        await unitFlush(); // a unit checkpoint (the drain gathers every 5)
-        input.widget.invalidateRoots();
-        // Mid-catch-up Builder: fold the accumulated `new` roots when the
-        // trigger says so; the stage re-asserts after a built fold.
-        if (input.maybeBuild !== undefined) {
-          const built = await input.maybeBuild();
-          if (input.signal.aborted) return;
-          if (built) input.widget.startStage(WIDGET_STAGE, { batch: { done: batchOffset + done, total: batchTotal } });
-        }
-      } else {
-        // 0 records — the model's verdict, or the call was aborted mid-flight
-        // (an aborted call is NOT a verdict: the range stays unobserved).
-        if (input.signal.aborted) return;
-        core.store.appendObservation(store, {
-          coversFromId: chunk.firstEntryId,
-          coversUpToId: chunk.lastEntryId,
-          records: [],
-          tokenCount: EMPTY_RECORDS,
-        });
-        await unitFlush(); // the skip marker rides the same unit checkpoints
-      }
+      // 0 records — the model's verdict, or the call was aborted mid-flight
+      // (an aborted call is NOT a verdict: the range stays unobserved).
+      if (records.length === EMPTY_RECORDS && input.signal.aborted) return;
+      if (!(await persistRange(chunk, records))) return;
       // an all-bad chunk (every record cited a foreign id) — the user is warned.
       if (toolState.attempted > EMPTY_RECORDS && records.length === EMPTY_RECORDS) {
         notify("Observer skipped a chunk: all observations cited invalid source ids", "warning");
@@ -708,15 +799,15 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
 
 // --- persist helpers -------------------------------------------------------
 
-/** Wrap a chunk's records in fresh `new` root nodes + persist immediately: one
- *  graph_delta batch (wrapper create_node + record_observation pairs in live
- *  order) and one observation entry spanning the chunk's range. The chunk is
- *  prepared WHOLE before anything applies, so a mid-prepare throw leaves the
- *  graph exactly as it was. */
+/** Wrap a range's records (a chunk's, or an imported entry's) in fresh `new`
+ *  root nodes + persist immediately: one graph_delta batch (wrapper
+ *  create_node + record_observation pairs in live order) and one observation
+ *  entry spanning the range. The batch is prepared WHOLE before anything
+ *  applies, so a mid-prepare throw leaves the graph exactly as it was. */
 function persistChunk(
   core: CoreHandle,
   store: StoreContext,
-  chunk: RenderedChunk,
+  chunk: CoveredRange,
   records: readonly RecordObservation[],
   entryById: Map<string, SessionEntry>,
   resolver: EntryResolver,

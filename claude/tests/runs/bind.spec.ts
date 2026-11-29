@@ -655,9 +655,10 @@ describe("bind — every built stage-run input wires the unit-commit flush seam"
 });
 
 describe("bind — every Observer run cuts its gap at the session's fork points", () => {
-  test("every await runObserver({ input literal in bind.ts carries splitAfter", () => {
+  test("every await runObserver({ input literal in bind.ts carries splitAfter; the trigger and compaction runs import from the family, the repair never", () => {
     const text = readFileSync(path.resolve(__dirname, "../../host/runs/bind.ts"), "utf8");
     const suspects: string[] = [];
+    const importing: boolean[] = [];
     let scans = 0;
     for (const m of text.matchAll(/await runObserver\(\{/g)) {
       scans += 1;
@@ -676,9 +677,12 @@ describe("bind — every Observer run cuts its gap at the session's fork points"
       }
       const body = end === -1 ? "" : text.slice(open, end + 1);
       if (!body.includes("splitAfter: observerSplitAfter(")) suspects.push(`runObserver at offset ${String(m.index)}`);
+      importing.push(/\bfamilyObservations\b/.test(body));
     }
-    // the trigger, compaction and command runs
+    // the trigger, compaction and command runs (the re-observe repair counts
+    // its chunks up front: it imports nothing)
     expect(scans).toBe(3);
     expect(suspects).toEqual([]);
+    expect(importing).toEqual([true, true, false]);
   });
 });

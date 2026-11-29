@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
+
+// Observation reuse across a session family. Before it observes a stretch it
+// shares with another member of its family, a conversation's Observer takes
+// the whole observation entries that member already persisted there. An entry
+// is taken only when it covers whole render groups of one fork-point segment
+// and every record of it cites entries of that range alone: it is then valid
+// verbatim in the importer's branch. The importer writes it into its own
+// store as its Observer would have written it; the source's tree is never
+// copied.
+
+import type { RenderGroup } from "../../core/src/format/chunk.js";
+import { log } from "../../core/src/log.js";
+import { decodeObservation, type ObservationEntry } from "../../core/src/store/codecs.js";
+import type { Importance } from "../../core/src/types.js";
+import { errDetail } from "../log/err-detail.js";
+import { conversationKey, getCachedConfigDir, sessionDirPath } from "../state.js";
+import type { FsAdapter } from "../storage/fs-adapter.js";
+import { foldLedger, type LedgerRecord } from "../storage/ledger.js";
+import { peekSessionStorage } from "../storage/session-storage.js";
+import { forkKeysOf } from "./registry.js";
+
+/** A family member's persisted observation entry. */
+export interface FamilyObservation {
+  /** The member's conversation key. */
+  readonly from: string;
+  readonly entry: ObservationEntry & { readonly coversFromId: string };
+}
+
+/** The family's persisted observation entries by the first entry each covers. */
+export type FamilyObservations = ReadonlyMap<string, readonly FamilyObservation[]>;
+
+/** No family member has persisted anything. */
+export const NO_FAMILY_OBSERVATIONS: FamilyObservations = new Map();
+
+/** One record of an imported entry, as the importer's Observer persists it. */
+interface ImportedRecord {
+  readonly summary: string;
+  readonly importance: Importance;
+  readonly sourceEntryIds: string[];
+}
+
+/** An entry to import: the member it comes from, its range and its records
+ *  (none for an empty verdict). */
+export interface PlannedImport {
+  readonly from: string;
+  readonly firstEntryId: string;
+  readonly lastEntryId: string;
+  readonly records: readonly ImportedRecord[];
+}
+
+/** A segment's imports in branch order and the first render group left to
+ *  observe. */
+export interface ImportPlan {
+  readonly imports: readonly PlannedImport[];
+  readonly restFrom: number;
+}
+
+const FIRST_GROUP = 0;
+const NEXT = 1;
+const KEY_SEPARATOR = "|";
+const NO_TOKENS = 0;
+
+/**
+ * The imports of a segment's render groups. From the first group on, an
+ * entry is taken when it starts at the current group, ends at the last block
+ * of that group or a later one, and every record decodes and cites only
+ * entries of the groups it covers — of several, the one reaching furthest.
+ * The plan stops at the first group no such entry starts at: the frontier
+ * only moves forward, so a match past an unobserved group is never taken.
+ */
+export function planImports(groups: readonly RenderGroup[], family: FamilyObservations): ImportPlan {
+  const imports: PlannedImport[] = [];
+  if (family.size === 0) return { imports, restFrom: FIRST_GROUP };
+  const endOf = new Map<string, number>();
+  groups.forEach((group, index) => {
+    const last = group.blocks[group.blocks.length - 1];
+    if (last !== undefined) endOf.set(last.entryId, index);
+  });
+  let at = FIRST_GROUP;
+  while (at < groups.length) {
+    const first = groups[at]?.blocks[FIRST_GROUP];
+    if (first === undefined) break;
+    const best = furthestImportAt(groups, at, family.get(first.entryId) ?? [], endOf);
+    if (best === null) break;
+    imports.push(best.planned);
+    at = best.end + NEXT;
+  }
+  return { imports, restFrom: at };
+}
+
+function furthestImportAt(
+  groups: readonly RenderGroup[],
+  at: number,
+  candidates: readonly FamilyObservation[],
+  endOf: ReadonlyMap<string, number>,
+): { planned: PlannedImport; end: number } | null {
+  let best: { planned: PlannedImport; end: number } | null = null;
+  for (const candidate of candidates) {
+    const end = endOf.get(candidate.entry.coversUpToId);
+    if (end === undefined || end < at || (best !== null && end <= best.end)) continue;
+    const records = recordsWithin(candidate.entry, groups.slice(at, end + NEXT));
+    if (records === null) continue;
+    best = {
+      end,
+      planned: {
+        from: candidate.from,
+        firstEntryId: candidate.entry.coversFromId,
+        lastEntryId: candidate.entry.coversUpToId,
+        records,
+      },
+    };
+  }
+  return best;
+}
+
+/** The entry's records when each decodes and cites only the covered groups'
+ *  entries; null otherwise. */
+function recordsWithin(entry: ObservationEntry, covered: readonly RenderGroup[]): ImportedRecord[] | null {
+  const ids = new Set(covered.flatMap((group) => group.blocks.map((block) => block.entryId)));
+  const records: ImportedRecord[] = [];
+  for (const raw of entry.records) {
+    const obs = decodeObservation(raw);
+    if (obs === null || obs.sourceEntryIds.some((id) => !ids.has(id))) return null;
+    records.push({ summary: obs.summary, importance: obs.importance, sourceEntryIds: [...obs.sourceEntryIds] });
+  }
+  return records;
+}
+
+// ---- the family's persisted observations ---------------------------------------------
+
+/** The members a conversation of the session may import from: the main
+ *  conversation and every known fork, itself excepted. */
+function membersOf(sessionId: string, selfKey: string): string[] {
+  return [conversationKey(sessionId, null), ...forkKeysOf(sessionId)].filter((key) => key !== selfKey);
+}
+
+function agentIdOf(key: string): string | null {
+  const bar = key.indexOf(KEY_SEPARATOR);
+  return bar < 0 ? null : key.slice(bar + NEXT);
+}
+
+/** A member's records: from its loaded context when it has one, else read
+ *  from its directory (with a resident member's unflushed records). */
+async function recordsOf(key: string, sessionId: string, fs: FsAdapter): Promise<readonly LedgerRecord[]> {
+  const storage = peekSessionStorage(key);
+  const shared = storage?.sharedPrepared;
+  if (storage !== undefined && shared !== null && shared !== undefined && shared.sessionId === sessionId) {
+    return [...shared.context.recordsRef.flushed, ...storage.ledger.liveRecords()];
+  }
+  const configDir = getCachedConfigDir();
+  const dir = storage?.dir ?? (configDir === null ? null : sessionDirPath(configDir, sessionId, agentIdOf(key)));
+  if (dir === null) return [];
+  const fold = await foldLedger(storage?.fs ?? fs, dir);
+  return [...fold.records, ...(storage?.ledger.liveRecords() ?? [])];
+}
+
+function observationOf(record: LedgerRecord): FamilyObservation["entry"] | null {
+  if (record.kind !== "observation") return null;
+  const payload = record.payload as Partial<ObservationEntry> | null;
+  if (payload === null || typeof payload !== "object") return null;
+  const { coversFromId, coversUpToId, records } = payload;
+  if (typeof coversFromId !== "string" || typeof coversUpToId !== "string" || !Array.isArray(records)) return null;
+  return { coversFromId, coversUpToId, records, tokenCount: payload.tokenCount ?? NO_TOKENS };
+}
+
+/**
+ * The observation entries the session's other members persisted, by the
+ * first entry each covers. A member whose records cannot be read is skipped
+ * (its stretches are then observed again).
+ */
+export async function familyObservationsOf(
+  sessionId: string,
+  selfKey: string,
+  fs: FsAdapter,
+): Promise<FamilyObservations> {
+  const byFirst = new Map<string, FamilyObservation[]>();
+  for (const key of membersOf(sessionId, selfKey)) {
+    let records: readonly LedgerRecord[];
+    try {
+      records = await recordsOf(key, sessionId, fs);
+    } catch (err) {
+      log.warn(`fork reuse: the observations of ${key} could not be read: ${errDetail(err)}`);
+      continue;
+    }
+    for (const record of records) {
+      const entry = observationOf(record);
+      if (entry === null) continue;
+      const list = byFirst.get(entry.coversFromId) ?? [];
+      list.push({ from: key, entry });
+      byFirst.set(entry.coversFromId, list);
+    }
+  }
+  return byFirst;
+}

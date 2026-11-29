@@ -6,7 +6,7 @@
 
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { describe, expect, test } from "vitest";
-import { segmentsAfter, splitAfterIds } from "../../host/fork/segments.js";
+import { endsAtFork, segmentsAfter, splitAfterIds } from "../../host/fork/segments.js";
 
 const entry = (id: string): SessionEntry => ({ id }) as unknown as SessionEntry;
 
@@ -27,10 +27,16 @@ describe("fork segments — the cuts", () => {
     expect(cuts.size).toBe(0);
   });
 
-  test("a fork point at or past the gap's last entry cuts nothing", () => {
+  test("a fork point at or past the gap's last entry follows the last entry: the whole gap is shared", () => {
     const branch = ["e1", "e2", "r3"];
-    expect(splitAfterIds(["e1", "e2"], branch, new Set(["e2"])).size).toBe(0);
-    expect(splitAfterIds(["e1", "e2"], branch, new Set(["r3"])).size).toBe(0);
+    const gap = ["e1", "e2"].map(entry);
+    for (const point of ["e2", "r3"]) {
+      const cuts = splitAfterIds(["e1", "e2"], branch, new Set([point]));
+      expect([...cuts]).toEqual(["e2"]);
+      const segments = segmentsAfter(gap, cuts);
+      expect(segments.map((s) => s.map((e) => e.id))).toEqual([["e1", "e2"]]);
+      expect(endsAtFork(segments[0] ?? [], cuts)).toBe(true);
+    }
   });
 
   test("a fork point that is not on the branch cuts nothing", () => {
@@ -50,6 +56,15 @@ describe("fork segments — the segments", () => {
     const gap = ["e1", "e2", "e3", "e4"].map(entry);
     const segments = segmentsAfter(gap, new Set(["e1", "e3"]));
     expect(segments.map((s) => s.map((e) => e.id))).toEqual([["e1"], ["e2", "e3"], ["e4"]]);
+  });
+
+  test("a segment ending where a fork point follows is shared; the stretch after the last one is the conversation's own", () => {
+    const gap = ["e1", "e2", "e3"].map(entry);
+    const cuts = new Set(["e1"]);
+    const [shared, own] = segmentsAfter(gap, cuts);
+    expect(endsAtFork(shared ?? [], cuts)).toBe(true);
+    expect(endsAtFork(own ?? [], cuts)).toBe(false);
+    expect(endsAtFork([], cuts)).toBe(false);
   });
 
   test("without cuts the gap is one segment; an empty gap has none", () => {
