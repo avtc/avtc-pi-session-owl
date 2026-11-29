@@ -309,11 +309,11 @@ describe("fork wiring — the base's lifetime", () => {
   });
 
   test("a session's family claims go with the session", async () => {
-    await harness.dispatch("classic.SessionStart", { session_id: "sess-z", transcript_path: "/t/sess-z.jsonl" });
-    familyClaimsFor("sess-z", "sess-z").claim(["x1"]);
-    expect(familyClaimsFor("sess-z", "probe").heldElsewhere(["x1"])?.key).toBe("sess-z");
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-zc", transcript_path: "/t/sess-zc.jsonl" });
+    familyClaimsFor("sess-zc", "sess-zc").claim(["x1"]);
+    expect(familyClaimsFor("sess-zc", "probe").heldElsewhere(["x1"])?.key).toBe("sess-zc");
     await harness.dispatch("session.end", { reason: "exit" });
-    expect(familyClaimsFor("sess-z", "probe").heldElsewhere(["x1"])).toBeNull();
+    expect(familyClaimsFor("sess-zc", "probe").heldElsewhere(["x1"])).toBeNull();
   });
 
   test("a loop that never served a conversation leaves no departed mark past its session", async () => {

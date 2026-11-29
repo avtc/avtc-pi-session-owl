@@ -204,10 +204,11 @@ export function forkGate(key: string): Promise<void> | undefined {
 const NO_REF = Symbol("no-ref");
 
 async function readRef(deps: ForkDetectDeps): Promise<ForkContextRef | null | typeof NO_REF> {
-  if (deps.transcriptPath === null) return null;
+  const path = deps.transcriptPath;
+  if (path === null) return null;
   let text: string;
   try {
-    text = await deps.readText(deps.transcriptPath);
+    text = await deps.readText(path);
   } catch {
     return null; // not written yet, or moved — the parent rows answer alone
   }
@@ -447,8 +448,9 @@ function parentCandidatesFor(sessionId: string, forkKey: string): ParentCandidat
 
 /** The platform reads a fork's first-row detection needs. */
 export interface ForkRowIo {
-  /** The session transcript path (null when unknown). */
-  sessionTranscriptPath: string | null;
+  /** The session transcript path as it stands now (null when unknown — it
+   *  moves when the session enters a worktree). */
+  sessionTranscriptPath(): string | null;
   readText(path: string): Promise<string>;
   after(ms: number, fn: () => void): void;
   now(): number;
@@ -462,16 +464,19 @@ export interface ForkRowIo {
  * rows are complete (its records are folded from its directory); a parent
  * subagent's re-created mirror may still miss its earlier turns, so its
  * served state is read from its directory the way a restore reads it (the
- * rows at hand only place the fork's first row). A parent subagent the
- * registry holds no answer for (a fork whose restore failed, or whose
- * descriptor is still being read) has its own base resolved first.
+ * rows at hand only place the fork's first row). A parent subagent whose own
+ * base is not settled yet (still PENDING, a restore that failed, or a
+ * descriptor still being read) has it resolved first — the fork waits for
+ * it.
  */
 function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): BaseCut {
   const storage = peekSessionStorage(point.parentKey);
   if (storage === undefined) return { kind: "none", reason: `the parent ${point.parentKey} holds no storage` };
   const parentState = forks.get(point.parentKey);
-  if (parentState?.status === "pending") return { kind: "none", reason: "the parent fork's own base is still pending" };
-  const parentUnknown = point.parentAgentId !== null && parentState === undefined && !notForks.has(point.parentKey);
+  const parentUnknown =
+    point.parentAgentId !== null &&
+    (parentState === undefined || parentState.status === "pending") &&
+    !notForks.has(point.parentKey);
   const knownBase = parentState?.status === "ready" ? parentState.base : null;
   const live = { producerId: storage.ledger.producerId, lastSeq: storage.ledger.lastSeq };
   const createdAt = io.now();
@@ -828,8 +833,11 @@ export async function forkStepForRow(
   notForks.delete(key);
   await detectFork(key, spawn.toolUseId, {
     candidates: () => parentCandidatesFor(sessionId, key),
-    transcriptPath:
-      io.sessionTranscriptPath === null ? null : forkTranscriptPath(io.sessionTranscriptPath, sessionId, agentId),
+    // read at every attempt: the session's transcript may move meanwhile
+    get transcriptPath() {
+      const session = io.sessionTranscriptPath();
+      return session === null ? null : forkTranscriptPath(session, sessionId, agentId);
+    },
     readText: io.readText,
     after: io.after,
     cutBase: (point) => cutFromParent(point, sessionId, io),
@@ -870,7 +878,11 @@ export function releaseFork(key: string): void {
   gates.delete(key);
   notForks.delete(key);
   restores.delete(key);
+  // a base still being cut is no answer any more: the parent rows its first
+  // row placed ahead go with it (the loop serves its own rows)
+  const ahead = adoptedAhead.get(key);
   adoptedAhead.delete(key);
+  ahead?.mirror.forgetAdopted(ahead.uuids);
   wake(key);
 }
 

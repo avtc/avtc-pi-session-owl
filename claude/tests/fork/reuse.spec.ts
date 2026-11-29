@@ -282,8 +282,10 @@ describe("fork reuse — the family's persisted entries", () => {
     // fork B's copy of it, written after fork A's rescan
     const b = getSessionStorage(forkB, "sess-u7", "fb");
     b.ledger.append("observation", { ...payload("x1", "x2"), records: [record("c9", ["x1"])] }, "fb-1");
+    b.ledger.append("observation", payload("y1", "y2"), "fb-1"); // fork B's own: read
     const family = await familyObservationsOf("sess-u7", "sess-u7", fsOf("sess-u7"), []);
     expect(family.has("x1")).toBe(false);
+    expect(family.get("y1")?.map((o) => o.from)).toEqual([forkB]);
   });
 
   test("the importer's rescan voids a member's earlier entry in every copy another member writes later", async () => {
@@ -304,9 +306,12 @@ describe("fork reuse — the family's persisted entries", () => {
     await later();
     // fork B copies fork A's entry after main's rescan
     const copy = { ...payload("x1", "x2"), records: [record("c9", ["x1"])] };
-    getSessionStorage(forkB, "sess-u8", "fb").ledger.append("observation", copy, "fb-1");
+    const b = getSessionStorage(forkB, "sess-u8", "fb");
+    b.ledger.append("observation", copy, "fb-1");
+    b.ledger.append("observation", payload("y1", "y2"), "fb-1"); // fork B's own: read
     const family = await familyObservationsOf("sess-u8", "sess-u8", fsOf("sess-u8"), [main.ledger.liveRecords()]);
     expect(family.has("x1")).toBe(false);
+    expect(family.get("y1")?.map((o) => o.from)).toEqual([forkB]);
   });
 
   test("a copy of an entry a rescan voided stays void, however late it was written", async () => {

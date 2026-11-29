@@ -67,9 +67,11 @@ function dirNameOf(entry: unknown): string | null {
   return name;
 }
 
-/** The transcript under another projects directory than `stalePath`'s —
- *  of several copies the newest (then the first of the directories whose
- *  name extends the stale one's: a worktree's); null when none holds it. */
+/** The transcript under another projects directory than `stalePath`'s, null
+ *  when none holds it. The directories related by name are looked at first
+ *  — a worktree's extends its repository's, and leaving it goes back — and
+ *  only when none of them holds it, every other one; of several copies in a
+ *  group the newest. */
 export async function relocatedTranscript(
   stalePath: string,
   io: TranscriptLocationIo = platformIo(),
@@ -85,19 +87,22 @@ export async function relocatedTranscript(
   }
   if (!Array.isArray(entries)) return null;
   const names = entries.map(dirNameOf).filter((name): name is string => name !== null && name !== project.tail);
-  const nested = (name: string): boolean => name.startsWith(project.tail);
-  let best: { path: string; mtimeMs: number } | null = null;
-  for (const name of [...names.filter(nested), ...names.filter((name) => !nested(name))]) {
-    const candidate = `${project.head}${file.separator}${name}${file.separator}${file.tail}`;
-    let st: FileStat | null;
-    try {
-      st = await io.stat(candidate);
-    } catch {
-      continue; // unreadable: not taken
+  const related = (name: string): boolean => name.startsWith(project.tail) || project.tail.startsWith(name);
+  const newestIn = async (group: readonly string[]): Promise<string | null> => {
+    let best: { path: string; mtimeMs: number } | null = null;
+    for (const name of group) {
+      const candidate = `${project.head}${file.separator}${name}${file.separator}${file.tail}`;
+      let st: FileStat | null;
+      try {
+        st = await io.stat(candidate);
+      } catch {
+        continue; // unreadable: not taken
+      }
+      if (st !== null && (best === null || st.mtimeMs > best.mtimeMs)) best = { path: candidate, mtimeMs: st.mtimeMs };
     }
-    if (st !== null && (best === null || st.mtimeMs > best.mtimeMs)) best = { path: candidate, mtimeMs: st.mtimeMs };
-  }
-  return best?.path ?? null;
+    return best?.path ?? null;
+  };
+  return (await newestIn(names.filter(related))) ?? (await newestIn(names.filter((name) => !related(name))));
 }
 
 /** How long a transcript found nowhere is not looked for again (a session

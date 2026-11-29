@@ -448,4 +448,30 @@ describe("ledger — a batch read that fails once", () => {
     expect(fold.unreadableFiles).toEqual([]);
     expect(fold.records.map((r) => r.producerId)).toEqual(["p-tr"]);
   });
+
+  test("a batch that is gone is not read again", async () => {
+    const dir = `${DIR}-gone`;
+    const mem2 = createMemoryFs();
+    const line = JSON.stringify({
+      producerId: "p-g",
+      seq: 1,
+      ts: 1000,
+      marker: "m1",
+      at: "m1",
+      kind: "usage",
+      payload: {},
+    });
+    await mem2.adapter.writeText(`${dir}/ledger-g1000001.jsonl`, `${line}\n`);
+    let reads = 0;
+    const gone = {
+      ...mem2.adapter,
+      readText: (path: string) => {
+        reads += 1;
+        return Promise.reject(new Error(`ENOENT: no such file or directory, open '${path}'`));
+      },
+    };
+    const fold = await foldLedger(gone as typeof mem2.adapter, dir);
+    expect(reads).toBe(1);
+    expect(fold.unreadableFiles).toEqual(["ledger-g1000001.jsonl"]);
+  });
 });

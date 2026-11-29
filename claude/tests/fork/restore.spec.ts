@@ -289,6 +289,97 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
     ).toBeUndefined();
   });
 
+  test("a grandchild detected while its parent fork's base is still PENDING waits for it and gets the whole base", async () => {
+    const forkP = await forkFamily("sess-r24", "fh2");
+    await harness.dispatch("session.append", {
+      ...row("fh2-3", "assistant", [spawnBlock("toolu_gq")]),
+      agentId: "fh2",
+    });
+    releaseFork(forkP);
+    const mainStorage = peekSessionStorage(hostState.conversationKey("sess-r24", null));
+    if (mainStorage === undefined) throw new Error("main storage resident");
+    mainStorage.sharedPrepared = null; // the parent's restore reads main's directory
+    // the parent's base is being restored (PENDING) while its read of main's directory is held
+    const mainDir = hostState.sessionDirPath(configDir(), "sess-r24", null);
+    let releaseRead: () => void = () => {};
+    let armed = true;
+    const heldFiles = filesWith(forkP, (path, read) => {
+      if (!armed || !path.startsWith(`${mainDir}/`)) return read();
+      armed = false;
+      return new Promise<string>((resolve, reject) => {
+        releaseRead = () => void read().then(resolve, reject);
+      });
+    });
+    const held = { files: heldFiles, release: () => releaseRead() };
+    const resolvingP = forkBaseFor(forkP, held.files);
+    await settle();
+    expect(forkStateOf(forkP)?.status).toBe("pending");
+    harness.setAgentRoster([
+      { id: "fh2", type: "fork" },
+      { id: "gq", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("gq-1", "assistant", [spawnBlock("toolu_gq")]), agentId: "gq" });
+    await settle();
+    const keyG = hostState.conversationKey("sess-r24", "gq");
+    expect(forkStateOf(keyG)?.status).toBe("pending"); // it waits for the parent
+    held.release();
+    await resolvingP;
+    await settle();
+    const baseG = readyBase(keyG);
+    expect(baseG.rows.map((r) => r.uuid)).toEqual(["p0", "r0", "fh2-1", "fh2-2"]);
+    expect(baseG.records.some((r) => JSON.stringify(r.payload).includes("Build the demo"))).toBe(true);
+  });
+
+  test("a fork released while its base is still cut takes the parent rows it placed back out of its mirror", async () => {
+    const forkP = await forkFamily("sess-r25", "fs2");
+    await harness.dispatch("session.append", {
+      ...row("fs2-3", "assistant", [spawnBlock("toolu_gs")]),
+      agentId: "fs2",
+    });
+    releaseFork(forkP); // the cut reads the parent's base later …
+    const letGo = harness.fsHoldRead(
+      `${hostState.sessionDirPath(configDir(), "sess-r25", "fs2")}/${FORK_BASE_FILENAME}`,
+    );
+    try {
+      harness.setAgentRoster([
+        { id: "fs2", type: "fork" },
+        { id: "gs", type: "fork" },
+      ]);
+      await harness.dispatch("session.append", {
+        ...row("gs-1", "assistant", [spawnBlock("toolu_gs")]),
+        agentId: "gs",
+      });
+      await settle();
+      const keyG = hostState.conversationKey("sess-r25", "gs");
+      const mirror = peekSessionStorage(keyG)?.mirror;
+      expect(forkStateOf(keyG)?.status).toBe("pending"); // … and that read is held
+      expect(mirror?.rowByUuid("p0")).toBeDefined(); // the parent rows placed ahead
+      releaseFork(keyG); // the fork hands off mid-turn
+      expect(mirror?.rowByUuid("p0")).toBeUndefined();
+      expect(mirror?.rowByUuid("gs-1")).toBeDefined();
+    } finally {
+      letGo();
+    }
+  });
+
+  test("a descriptor chain that loops back to itself restores no base — it never spins", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-r26", transcript_path: "/t/sess-r26.jsonl" });
+    const descriptor = (parentAgentId: string) =>
+      `${JSON.stringify({ v: 1, parentSessionId: "sess-r26", parentAgentId, parentLastUuid: "x1", hw: {}, createdAt: 1 })}\n`;
+    // loop X's descriptor names loop Y as its parent, and Y's names X
+    await harness.fsWrite(
+      `${hostState.sessionDirPath(configDir(), "sess-r26", "lx")}/${FORK_BASE_FILENAME}`,
+      descriptor("ly"),
+    );
+    await harness.fsWrite(
+      `${hostState.sessionDirPath(configDir(), "sess-r26", "ly")}/${FORK_BASE_FILENAME}`,
+      descriptor("lx"),
+    );
+    const keyX = hostState.conversationKey("sess-r26", "lx");
+    expect(await forkBaseFor(keyX, filesOf(keyX))).toBeNull();
+    expect(forkStateOf(keyX)).toMatchObject({ status: "unavailable" });
+  });
+
   test("a parent directory read that misses the fork point (a rewrite under it) is taken once more", async () => {
     const forkA = await forkFamily("sess-r13", "ga");
     await harness.dispatch("session.append", { ...row("ga-3", "assistant", [spawnBlock("toolu_gb")]), agentId: "ga" });

@@ -68,6 +68,27 @@ describe("fork claims", () => {
     await settledOrAborted(holder, new AbortController().signal);
     const aborted = new AbortController();
     aborted.abort();
-    await settledOrAborted({ key: "main", settled: new Promise<void>(() => {}) }, aborted.signal);
+    await settledOrAborted({ key: "main", settled: new Promise<void>(() => {}), withdraw: () => {} }, aborted.signal);
+  });
+
+  test("a claim is awaited only while a member actually waits on it — an aborted wait counts no more", async () => {
+    const main = familyClaimsFor("claims-u6", "main");
+    const fork = familyClaimsFor("claims-u6", "fork");
+    const release = main.claim(["t1"]);
+    expect(main.awaited()).toBe(false);
+    const holder = fork.heldElsewhere(["t1"]);
+    if (holder === null) throw new Error("held by main");
+    const abort = new AbortController();
+    const waited = settledOrAborted(holder, abort.signal);
+    expect(main.awaited()).toBe(true); // the fork waits
+    abort.abort();
+    await waited;
+    expect(main.awaited()).toBe(false); // it waits no more
+    // a wait begun after the waiter's abort never counts
+    const late = fork.heldElsewhere(["t1"]);
+    if (late === null) throw new Error("held by main");
+    await settledOrAborted(late, abort.signal);
+    expect(main.awaited()).toBe(false);
+    release();
   });
 });

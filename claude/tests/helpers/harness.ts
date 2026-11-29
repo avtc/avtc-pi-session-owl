@@ -25,12 +25,16 @@ export function createHarness() {
 
   const writeRefusals = new Set<string>();
   const statRefusals = new Set<string>();
+  const readHolds = new Map<string, Promise<void>>();
   const fsNoun = {
     write: async (path: string, text: string) => {
       for (const prefix of writeRefusals) if (path.startsWith(prefix)) throw new Error("write refused (test)");
       files.set(path, text);
     },
     read: async (path: string) => {
+      // a held read waits until the test lets it go
+      const hold = readHolds.get(path);
+      if (hold !== undefined) await hold;
       // cap-refusal simulation: a refused path throws the platform's
       // over-4-MiB message (the rewind helper tier's trigger)
       if (fsRefusals.has(path)) throw new Error("a text is over the 4194304-byte limit");
@@ -484,6 +488,20 @@ export function createHarness() {
     fsRefuseWrite: (prefix: string | null) => {
       if (prefix === null) writeRefusals.clear();
       else writeRefusals.add(prefix);
+    },
+    /** Hold every read of a path until the returned function lets them go. */
+    fsHoldRead: (path: string): (() => void) => {
+      let release: () => void = () => {};
+      readHolds.set(
+        path,
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      );
+      return () => {
+        readHolds.delete(path);
+        release();
+      };
     },
     /** Make stats of a path fail as a held file's do (null clears). */
     fsRefuseStat: (path: string | null) => {

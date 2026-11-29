@@ -48,21 +48,46 @@ describe("relocatedTranscript", () => {
     );
   });
 
-  test("of several copies the newest; of equally new ones, a worktree's directory first", async () => {
-    const dirs = { "/cfg/projects": ["A--other", "E--work--claude-worktrees-x", "E--work"] };
-    const newerElsewhere = ioOver(dirs, {
+  test("a directory related by name wins, the others are not even looked at; of several copies the newest", async () => {
+    const dirs = {
+      "/cfg/projects": ["A--other", "E--work--claude-worktrees-x", "E--work--claude-worktrees-y", "E--work"],
+    };
+    const stats: string[] = [];
+    const base = ioOver(dirs, {
       "/cfg/projects/A--other/sess-1.jsonl": 9,
       "/cfg/projects/E--work--claude-worktrees-x/sess-1.jsonl": 5,
+      "/cfg/projects/E--work--claude-worktrees-y/sess-1.jsonl": 7,
     });
-    expect(await relocatedTranscript("/cfg/projects/E--work/sess-1.jsonl", newerElsewhere)).toBe(
-      "/cfg/projects/A--other/sess-1.jsonl",
+    const io: TranscriptLocationIo = {
+      list: base.list,
+      stat: async (path) => {
+        stats.push(path);
+        return await base.stat(path);
+      },
+    };
+    expect(await relocatedTranscript("/cfg/projects/E--work/sess-1.jsonl", io)).toBe(
+      "/cfg/projects/E--work--claude-worktrees-y/sess-1.jsonl",
     );
-    const tied = ioOver(dirs, {
-      "/cfg/projects/A--other/sess-1.jsonl": 5,
-      "/cfg/projects/E--work--claude-worktrees-x/sess-1.jsonl": 5,
-    });
-    expect(await relocatedTranscript("/cfg/projects/E--work/sess-1.jsonl", tied)).toBe(
-      "/cfg/projects/E--work--claude-worktrees-x/sess-1.jsonl",
+    expect(stats.some((path) => path.includes("A--other"))).toBe(false);
+  });
+
+  test("leaving a worktree: the repository's own directory (the stale name extends it) is found", async () => {
+    const io = ioOver(
+      { "/cfg/projects": ["E--work", "E--work--claude-worktrees-x", "B--unrelated"] },
+      { "/cfg/projects/E--work/sess-1.jsonl": 1 },
+    );
+    expect(await relocatedTranscript("/cfg/projects/E--work--claude-worktrees-x/sess-1.jsonl", io)).toBe(
+      "/cfg/projects/E--work/sess-1.jsonl",
+    );
+  });
+
+  test("with no related directory holding it, the newest copy anywhere else", async () => {
+    const io = ioOver(
+      { "/cfg/projects": ["A--one", "B--two", "E--work"] },
+      { "/cfg/projects/A--one/sess-1.jsonl": 3, "/cfg/projects/B--two/sess-1.jsonl": 8 },
+    );
+    expect(await relocatedTranscript("/cfg/projects/E--work/sess-1.jsonl", io)).toBe(
+      "/cfg/projects/B--two/sess-1.jsonl",
     );
   });
 

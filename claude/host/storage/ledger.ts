@@ -318,13 +318,19 @@ export function compareFoldOrder(a: LedgerRecord, b: LedgerRecord): number {
   return a.seq - b.seq;
 }
 
-/** Read one ledger batch; a failed read is taken once more (a sync client or
- *  a scanner may hold the file a moment) — a refusal for size is final. */
+/** A moment for a sync client or a scanner to let go of a batch file. */
+const BATCH_REREAD_DELAY_MS = 50;
+
+/** Read one ledger batch; a failed read is taken once more after a moment (a
+ *  sync client or a scanner may hold the file) — a refusal for size and a
+ *  file that is gone are final. */
 async function readBatch(fs: FsAdapter, path: string): Promise<string> {
   try {
     return await fs.readText(path);
   } catch (err) {
-    if (isCapRefusalText(errText(err))) throw err;
+    const message = errText(err);
+    if (isCapRefusalText(message) || /ENOENT|no such file/i.test(message)) throw err;
+    await new Promise((resolve) => setTimeout(resolve, BATCH_REREAD_DELAY_MS));
     return await fs.readText(path);
   }
 }

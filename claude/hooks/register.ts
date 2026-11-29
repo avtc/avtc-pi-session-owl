@@ -1409,7 +1409,7 @@ async function onSessionAppend($: any, e: AnyEvent, next: Next) {
           // a turn of a loop that handed off and ended: the loop is back
           if (isConversationRow(e as unknown as ClaudeRow)) noteLoopRow(conv.key);
           await forkStepForRow(conv.key, sessionId, agentId, e as unknown as ClaudeRow, {
-            sessionTranscriptPath: state.getCurrentTranscriptPath(),
+            sessionTranscriptPath: () => state.getCurrentTranscriptPath(),
             readText: (p) => bridge.currentServices().fsRead(p),
             after: (ms, fn) => {
               bridge.currentServices().clockAfter(ms, fn);

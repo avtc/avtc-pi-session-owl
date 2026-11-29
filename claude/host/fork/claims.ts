@@ -31,6 +31,9 @@ export interface ClaimHolder {
   /** Resolves when the claimant releases (its stretch done, failed or
    *  aborted). */
   readonly settled: Promise<void>;
+  /** Stop waiting: the claim is no longer awaited by this waiter (its
+   *  `settled` resolves at once). */
+  withdraw(): void;
 }
 
 /** One conversation's view of its session family's claims. */
@@ -49,6 +52,7 @@ export interface FamilyClaims {
 
 const NONE_RELEASED = 0;
 const NONE_WAITING = 0;
+const NOT_FOUND = -1;
 const sessions = new Map<string, SessionClaims>();
 
 function claimsOf(sessionId: string): SessionClaims {
@@ -69,11 +73,20 @@ export function familyClaimsFor(sessionId: string, key: string): FamilyClaims {
       const wanted = [...ids];
       for (const claim of state.live) {
         if (claim.key === key || !wanted.some((id) => claim.ids.has(id))) continue;
+        let waiter: (() => void) | null = null;
+        const settled = new Promise<void>((resolve) => {
+          waiter = resolve;
+          claim.waiters.push(resolve);
+        });
         return {
           key: claim.key,
-          settled: new Promise<void>((resolve) => {
-            claim.waiters.push(resolve);
-          }),
+          settled,
+          withdraw: () => {
+            if (waiter === null) return;
+            const at = claim.waiters.indexOf(waiter);
+            if (at !== NOT_FOUND) claim.waiters.splice(at, 1);
+            waiter();
+          },
         };
       }
       return null;
@@ -104,9 +117,15 @@ export function releaseAllClaims(): void {
 
 /** Resolve when `holder` settles or `signal` aborts, whichever comes first. */
 export function settledOrAborted(holder: ClaimHolder, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
+  if (signal.aborted) {
+    holder.withdraw(); // never waited: the claim is not awaited by it
+    return Promise.resolve();
+  }
   return new Promise<void>((resolve) => {
-    const onAbort = (): void => resolve();
+    const onAbort = (): void => {
+      holder.withdraw();
+      resolve();
+    };
     signal.addEventListener("abort", onAbort, { once: true });
     void holder.settled.then(() => {
       signal.removeEventListener("abort", onAbort);
