@@ -168,9 +168,13 @@ export async function reassertCore(key: string): Promise<void> {
 /** Drop a conversation's resident state (the subagent-handoff eviction — the
  *  hook awaits the key's run-lock first so a still-draining stage run keeps
  *  its store; session.end's dispose owns its own key). Log the outcome beside
- *  the activation trace so a handoff is greppable like a swap. */
+ *  the activation trace so a handoff is greppable like a swap. An evicted
+ *  LIVE key stops being live: the loop may still pin after its handoff (its
+ *  last steps, its turn end), and a same-key fast path would hand out a
+ *  lazily created empty graph instead of re-loading the loop's own state. */
 export function evictResidentConversation(key: string): void {
   graphStore.evictConversation(key);
+  if (currentKey === key) currentKey = null;
   log.info(`handoff: evicted resident state key=${key}`);
 }
 

@@ -20,6 +20,7 @@ import { makeObservation, type NodeId, type ObsId } from "../core/src/types.js";
 import {
   _resetCoreInstances,
   currentCoreKey,
+  evictResidentConversation,
   getCore,
   type Resolver,
   reassertCore,
@@ -277,6 +278,35 @@ describe("core multiplexer — serialized swap", () => {
     await getCore("sA", { ctxFactory: () => ctx }); // the next arrival cold-loads
     expect(renderDetails("o1", ["e0"], countingResolver)).not.toBeNull();
     expect(resolverCalls).toBe(3); // re-rendered — the teardown dropped the bucket
+  });
+
+  test("a handoff eviction of the LIVE key makes its next getCore a cold reload, never an empty graph", async () => {
+    // The subagent handoff evicts the loop's resident state while the loop
+    // may still be the live key (its last steps and its turn end still pin).
+    // A same-key fast path would then hand out a lazily created EMPTY graph:
+    // the loop's goal re-seeds and re-extracts, and every later write mints
+    // ids from 1 against a ledger that already holds them.
+    const ctx = makeFakeCtx();
+    const core = await getCore("sA|agent-h", { ctxFactory: () => ctx });
+    appendObs(core, ctx, "o1", "the loop's observation");
+    const replays = ctx.replays;
+    evictResidentConversation("sA|agent-h");
+    const again = await getCore("sA|agent-h");
+    expect(ctx.replays).toBeGreaterThan(replays); // the sticky ctxFactory served a cold load
+    expect(observationsInGraph(again)).toEqual(["o1"]);
+  });
+
+  test("an eviction of a key that is not live leaves the live key's fast path intact", async () => {
+    const ctxA = makeFakeCtx();
+    const ctxB = makeFakeCtx();
+    await getCore("sA|agent-x", { ctxFactory: () => ctxB });
+    const coreA = await getCore("sA", { ctxFactory: () => ctxA });
+    appendObs(coreA, ctxA, "o1", "main's observation");
+    const replays = ctxA.replays;
+    evictResidentConversation("sA|agent-x");
+    const again = await getCore("sA");
+    expect(ctxA.replays).toBe(replays);
+    expect(observationsInGraph(again)).toEqual(["o1"]);
   });
 
   test("reloadCoreFor is a no-op for a key that is not live (the next swap loads fresh)", async () => {

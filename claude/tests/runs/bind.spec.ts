@@ -13,6 +13,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { beforeEach, describe, expect, test } from "vitest";
 import { DEFAULT_CONFIG } from "../../core/src/config/schema.js";
 import { captureAppend, releaseCapture } from "../../host/capture/append-handler.js";
+import { evictResidentConversation } from "../../host/core-instances.js";
 import * as bridge from "../../host/engine-bridge.js";
 import { checkpointService } from "../../host/rewind/checkpoint-service.js";
 import { _resetBindings, getBinding, raceLoadBudget, releaseBinding, StoreLoadingError } from "../../host/runs/bind.js";
@@ -311,6 +312,28 @@ describe("conversation binding — the runtime assembly", () => {
     expect(binding.branch().map((e) => e.id)).toEqual(["x1"]);
     const stored = [...files.entries()].filter(([p]) => p.startsWith("/cfg/session-owl/sessions/sess-sub-agent-own/m"));
     expect(stored.map(([, text]) => text).join("")).not.toContain("main one");
+  });
+
+  test("a subagent's initial prompt is captured once: a handoff eviction mid-loop never re-seeds the goal", async () => {
+    // The handoff evicts the loop's resident state while its last steps and
+    // its turn end still pin; the next capture must find the captured prompt
+    // again (a cold reload of the loop's own records), not an empty graph that
+    // re-seeds nGoal and pays a second goal extraction.
+    const key = "sess-h|agent-h";
+    expect(state.ensureConversation("sess-h", "agent-h").key).toBe(key);
+    captureAppend(
+      key,
+      claudeRow("h1", null, "the loop's own task") as never,
+      ((k: string) => getSessionStorage(k, "sess-h", "agent-h").mirror) as never,
+    );
+    const binding = getBinding(key, "sess-h", "agent-h");
+    expect(await binding.captureInitialPromptForTurn()).toBe("the loop's own task");
+    await new Promise((resolve) => setTimeout(resolve, 30)); // the fire-and-forget goal extraction
+    const extractions = modelCalls.length;
+    evictResidentConversation(key);
+    expect(await binding.captureInitialPromptForTurn()).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(modelCalls.length).toBe(extractions);
   });
 
   test("an over-cap session transcript arms the bootstrap ladder for the main loop only — an agent loop's load never does", async () => {
