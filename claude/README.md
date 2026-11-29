@@ -12,6 +12,7 @@ Session memory as a background-maintained append-only knowledge graph; its roots
 - **Browse session memory** — `/owl-ls`, `/owl-cat`, `/owl-find` let you list, inspect, and search your memory graph; the `owl_recall` tool lets the agent recall on demand.
 - **Agent-initiated compaction** — the agent can schedule a compaction with its own continue notes.
 - **Live status widget** — a footer line shows the active maintenance stage, its progress, and its token cost.
+- **Fork subagents** — subagents in fork mode are supported: a fork starts with its parent agent's memory.
 
 ## Installation
 
