@@ -1529,8 +1529,10 @@ function ensureLiveChain($: any, sessionId: string): LiveChainProcessor {
       const st = (await bridge.currentServices().fsStat(path)) as { size?: unknown } | null;
       return { size: st !== null && typeof st.size === "number" ? st.size : null, gone: st === null };
     } catch (err) {
-      log.warn(`live chain stat failed: ${errText(err)}`);
-      return { size: null, gone: isMissingFileError(err) };
+      // a file that is gone is no failure: it is looked for where it went
+      const gone = isMissingFileError(err);
+      if (!gone) log.warn(`live chain stat failed: ${errText(err)}`);
+      return { size: null, gone };
     }
   };
   liveChain = new LiveChainProcessor({

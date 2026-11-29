@@ -21,9 +21,25 @@
 // fork subagent, and the fork call owl_recall for the initial prompt — the
 // plugin log must show the fork's base ready, the fork's directory must hold
 // its fork-base.json, and the fork's recall must serve the parent's prompt.
+//
+// Phase 4 (worktree): in a scratch git repository the main loop enters a
+// worktree (Claude Code moves the session's transcript into the worktree's
+// projects directory), then spawns a fork — the plugin must follow the moved
+// transcript quietly (its marker too), the fork must still serve the
+// parent's prompt, and a resume from the worktree must serve the same memory.
+// Skipped when git is not available.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -210,7 +226,113 @@ const recalled = forkRecall !== null && forkRecall.is_error !== true && JSON.str
 const ok3 = r3.status === 0 && baseReady && descriptor && recallRouted && recalled;
 const ms3 = Date.now() - t2;
 
-const ok = ok1 && ok2 && ok3;
+// --- phase 4: the session follows its transcript into a worktree -------------
+const WT_MARK = "SMOKE_WT build the demo";
+const TU_WT_SEARCH = "tu_smoke_wt_search";
+const TU_WT_ENTER = "tu_smoke_wt_enter";
+const TU_WT_FORK = "tu_smoke_wt_fork";
+const TU_WT_FORK_RECALL = "tu_smoke_wt_fork_recall";
+const TU_WT_RESUME_RECALL = "tu_smoke_wt_resume_recall";
+const wtMock = await startRoutedMock((body) => {
+  const msgs = Array.isArray(body.messages) ? body.messages : [];
+  const all = JSON.stringify(msgs);
+  const tools = Array.isArray(body.tools) ? body.tools.map((t) => t.name) : [];
+  const recall = (id) => [{ type: "tool_use", id, name: RECALL, input: { ids: ["oInitialPrompt"] } }];
+  if (all.includes(TU_WT_FORK_RECALL)) return [{ type: "text", text: "fork done" }];
+  if (all.includes("Your directive") && tools.includes(RECALL)) return recall(TU_WT_FORK_RECALL);
+  // the resumed session recalls its initial prompt
+  if (all.includes("SMOKE_WT_RESUME") && tools.includes(RECALL)) {
+    return all.includes(TU_WT_RESUME_RECALL) ? [{ type: "text", text: "resumed" }] : recall(TU_WT_RESUME_RECALL);
+  }
+  // the main loop loads EnterWorktree (a deferred tool), enters, then forks
+  if (all.includes(WT_MARK) && tools.includes("Agent")) {
+    if (!all.includes(TU_WT_SEARCH)) {
+      return [{ type: "tool_use", id: TU_WT_SEARCH, name: "ToolSearch", input: { query: "select:EnterWorktree" } }];
+    }
+    if (!all.includes(TU_WT_ENTER)) {
+      return [{ type: "tool_use", id: TU_WT_ENTER, name: "EnterWorktree", input: { name: "smoke-wt" } }];
+    }
+    if (!all.includes(TU_WT_FORK)) {
+      const input = { description: "smoke", subagent_type: "fork", prompt: "recall the parent memory" };
+      return [{ type: "tool_use", id: TU_WT_FORK, name: "Agent", input }];
+    }
+    return [{ type: "text", text: "main done" }];
+  }
+  return [{ type: "text", text: "ok" }];
+});
+const cfg4 = mkdtempSync(join(tmpdir(), "owl-live-smoke-wt-"));
+const proj4 = join(cfg4, "repo");
+const t3 = Date.now();
+const wtEnv = {
+  ...process.env,
+  CLAUDE_CONFIG_DIR: join(cfg4, "cfg"),
+  ANTHROPIC_BASE_URL: wtMock.base,
+  ANTHROPIC_AUTH_TOKEN: "smoke",
+  ANTHROPIC_MODEL: "mock-model",
+};
+const git4 = (...args) =>
+  spawnSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", ...args], {
+    cwd: proj4,
+    encoding: "utf8",
+  });
+mkdirSync(proj4);
+mkdirSync(wtEnv.CLAUDE_CONFIG_DIR);
+writeFileSync(join(proj4, "README.md"), "smoke\n");
+const gitReady = [git4("init", "-q"), git4("add", "README.md"), git4("commit", "-q", "-m", "init")].every(
+  (g) => g.status === 0,
+);
+/** A tool_result block of a transcript, by its tool_use id. */
+function toolResultIn(path, id) {
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    if (!line.includes(id)) continue;
+    try {
+      for (const block of JSON.parse(line).message?.content ?? []) {
+        if (block.type === "tool_result" && block.tool_use_id === id) return block;
+      }
+    } catch {
+      // non-json line
+    }
+  }
+  return null;
+}
+const carriesMark = (block) => block !== null && block.is_error !== true && JSON.stringify(block).includes(WT_MARK);
+const wtArgs = ["--dangerously-skip-permissions", "--plugin-dir", pluginDir];
+let ok4 = true;
+let wtLine = "skipped (git not available)";
+if (gitReady) {
+  const r4 = await runClaude(["-p", WT_MARK, ...wtArgs], { env: wtEnv, cwd: proj4, timeoutMs: 180_000 });
+  const files4 = filesUnder(cfg4);
+  const log4 = files4
+    .filter((p) => /avtc-pi-session-owl[\\/]\d+\.log$/.test(p))
+    .map((p) => readFileSync(p, "utf8"))
+    .join("\n");
+  // the session's transcript went into the worktree's projects directory
+  const wtTranscript = files4.find(
+    (p) => /--claude-worktrees-smoke-wt[\\/][^\\/]+\.jsonl$/.test(p) && readFileSync(p, "utf8").includes(TU_WT_ENTER),
+  );
+  const wtSession = wtTranscript?.match(/([^\\/]+)\.jsonl$/)?.[1] ?? "<none>";
+  const moved = /transcript moved: \S+ -> \S+--claude-worktrees-smoke-wt[\\/]\S+\.jsonl/.test(log4);
+  const quiet = !log4.includes("live chain stat failed");
+  const markerFile = files4.find((p) => p.endsWith(join("sessions", wtSession, ".session.json")));
+  const marker = markerFile !== undefined && readFileSync(markerFile, "utf8").includes("--claude-worktrees-smoke-wt");
+  // a fork spawned after the move still gets its parent's memory
+  const wtFork = files4.find(
+    (p) => /[\\/]subagents[\\/]agent-[^\\/]+\.jsonl$/.test(p) && readFileSync(p, "utf8").includes(TU_WT_FORK_RECALL),
+  );
+  const forked = wtFork !== undefined && carriesMark(toolResultIn(wtFork, TU_WT_FORK_RECALL));
+  // a resume from the worktree serves the same memory
+  const r5 = await runClaude(["-p", "SMOKE_WT_RESUME continue", "--resume", wtSession, ...wtArgs], {
+    env: wtEnv,
+    cwd: join(proj4, ".claude", "worktrees", "smoke-wt"),
+    timeoutMs: 120_000,
+  });
+  const resumed =
+    r5.status === 0 && wtTranscript !== undefined && carriesMark(toolResultIn(wtTranscript, TU_WT_RESUME_RECALL));
+  ok4 = r4.status === 0 && wtTranscript !== undefined && moved && quiet && marker && forked && resumed;
+  wtLine = `${ok4 ? "ok" : "FAIL"} (exit=${r4.status}, moved=${moved}, quiet=${quiet}, marker=${marker}, forked=${forked}, resumed=${resumed}, ${Date.now() - t3}ms)`;
+}
+
+const ok = ok1 && ok2 && ok3 && ok4;
 console.log(
   `[live-smoke] ${ok ? "ok" : "FAIL"} (exit=${r.status}, loadLine=${loaded}, refused=${refused}, answered=${answered}, ${ms}ms)`,
 );
@@ -221,6 +343,7 @@ if (!ok2 && servedRow === null) console.log("[live-smoke] serve: no tool_result 
 console.log(
   `[live-smoke] fork: ${ok3 ? "ok" : "FAIL"} (exit=${r3.status}, baseReady=${baseReady}, descriptor=${descriptor}, routed=${recallRouted}, recalled=${recalled}, ${ms3}ms)`,
 );
+console.log(`[live-smoke] worktree: ${wtLine}`);
 if (!ok1 || !ok2 || !ok3) {
   console.log(
     "[live-smoke] stderr tail:",
@@ -235,8 +358,10 @@ if (!ok1 || !ok2 || !ok3) {
 server.close();
 seq.server.close();
 routed.server.close();
+wtMock.server.close();
 restoreTypes();
 rmSync(cfg, { recursive: true, force: true });
 rmSync(cfg2, { recursive: true, force: true });
 rmSync(cfg3, { recursive: true, force: true });
+rmSync(cfg4, { recursive: true, force: true });
 process.exit(ok ? 0 : 1);

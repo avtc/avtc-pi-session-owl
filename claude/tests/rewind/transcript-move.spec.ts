@@ -20,10 +20,15 @@ beforeEach(async () => {
 });
 
 let logged: string[] = [];
+let warned: string[] = [];
 beforeEach(() => {
   logged = [];
+  warned = [];
   vi.spyOn(log, "info").mockImplementation((message: string) => {
     logged.push(message);
+  });
+  vi.spyOn(log, "warn").mockImplementation((message: string) => {
+    warned.push(message);
   });
 });
 afterEach(() => {
@@ -74,6 +79,7 @@ describe("a transcript moved into another projects directory", () => {
     const marker = (await harness.fsRead(hostState.sessionMarkerPath("sess-mv"))) ?? "";
     expect(marker).toContain("claude-worktrees-probe");
     expect(logged.join("\n")).toMatch(/transcript moved/);
+    expect(warned.join("\n")).not.toMatch(/live chain stat failed/); // a moved file is no failure
     // the chain goes on verifying at the new place: a rewind there is seen
     await harness.dispatch("session.append", promptRow("u3", "the edited branch"));
     await harness.fsWrite(MOVED, jsonl(fileRow("u1", null, "hello"), fileRow("u3", "u1", "the edited branch")));
@@ -117,6 +123,7 @@ describe("a transcript moved into another projects directory", () => {
     }
     expect(hostState.getCurrentTranscriptPath()).toBe(held);
     expect(logged.join("\n")).not.toMatch(/transcript moved/);
+    expect(warned.join("\n")).toMatch(/live chain stat failed: .*EBUSY/); // a held file is reported
   });
 
   test("a transcript found nowhere keeps the path the session start supplied", async () => {
