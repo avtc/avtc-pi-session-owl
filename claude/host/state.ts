@@ -147,7 +147,7 @@ export function parseSessionMarker(text: string): { sessionId: string; transcrip
 // ---- conversation registry -----------------------------------------------------
 
 export function conversationKey(sessionId: string, agentId: string | null): string {
-  return agentId ? `${sessionId}|${agentId}` : sessionId;
+  return agentId ? `${sessionId}${KEY_SEPARATOR}${agentId}` : sessionId;
 }
 
 const KEY_SEPARATOR = "|";

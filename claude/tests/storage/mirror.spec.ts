@@ -195,6 +195,15 @@ describe("mirror — sweep (first-recall fill)", () => {
     expect(w.rowVersion()).toBe(after);
   });
 
+  test("forgetAdopted keeps a row this writer flushed", async () => {
+    const w = new MirrorWriter(fs, `${DIR}-forget-flushed`, "forgetFlushed");
+    w.bufferRow(row("own", null));
+    await w.flush(); // no longer buffered: its batch holds it
+    w.forgetAdopted(["own"]);
+    expect(w.rowByUuid("own")).toBeDefined();
+    expect(w.arrivalOrder()).toEqual(["own"]);
+  });
+
   test("sweep reads all batches in order, builds uuid->file and anchors", async () => {
     const wA = new MirrorWriter(fs, DIR, "proc-A");
     const wB = new MirrorWriter(fs, DIR, "proc-B");

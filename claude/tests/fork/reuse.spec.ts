@@ -205,8 +205,12 @@ describe("fork reuse — the family's persisted entries", () => {
     expect(family.has("x1")).toBe(false);
   });
 
-  /** A later write time than every record so far (records order by it). */
-  const later = () => new Promise((r) => setTimeout(r, 5));
+  /** A later write time than every record so far (records order by it):
+   *  waits until the clock has moved on, never a fixed pause. */
+  const later = async (): Promise<void> => {
+    const from = Date.now();
+    while (Date.now() <= from) await new Promise((r) => setTimeout(r, 1));
+  };
 
   test("a fork with a loaded context offers its own entries only — never the base it inherited", async () => {
     await harness.dispatch("classic.SessionStart", { session_id: "sess-u3", transcript_path: "/t/sess-u3.jsonl" });
@@ -279,6 +283,29 @@ describe("fork reuse — the family's persisted entries", () => {
     const b = getSessionStorage(forkB, "sess-u7", "fb");
     b.ledger.append("observation", { ...payload("x1", "x2"), records: [record("c9", ["x1"])] }, "fb-1");
     const family = await familyObservationsOf("sess-u7", "sess-u7", fsOf("sess-u7"), []);
+    expect(family.has("x1")).toBe(false);
+  });
+
+  test("the importer's rescan voids a member's earlier entry in every copy another member writes later", async () => {
+    const forkA = await forkFamily("sess-u8", "fa");
+    await harness.dispatch("session.append", row("a3", "assistant", [spawnBlock("toolu_fb")]));
+    harness.setAgentRoster([
+      { id: "fa", type: "fork" },
+      { id: "fb", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("fb-1", "assistant", [spawnBlock("toolu_fb")]), agentId: "fb" });
+    await settle();
+    const forkB = hostState.conversationKey("sess-u8", "fb");
+    const main = peekSessionStorage("sess-u8");
+    if (main === undefined) throw new Error("main storage resident");
+    getSessionStorage(forkA, "sess-u8", "fa").ledger.append("observation", payload("x1", "x2"), "fa-1");
+    await later();
+    main.ledger.append("rescan", { at: "2026-11-29T00:00:00.000Z" }, "a3"); // the importer's rescan
+    await later();
+    // fork B copies fork A's entry after main's rescan
+    const copy = { ...payload("x1", "x2"), records: [record("c9", ["x1"])] };
+    getSessionStorage(forkB, "sess-u8", "fb").ledger.append("observation", copy, "fb-1");
+    const family = await familyObservationsOf("sess-u8", "sess-u8", fsOf("sess-u8"), [main.ledger.liveRecords()]);
     expect(family.has("x1")).toBe(false);
   });
 

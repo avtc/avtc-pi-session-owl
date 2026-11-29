@@ -642,9 +642,9 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     await letGoAfter(index);
     // Mid-catch-up Builder: fold the accumulated `new` roots when the
     // trigger says so; the stage re-asserts after a built fold. Never while
-    // a claim is held (a member waits on it): the stretch's last chunk lets
-    // go first, and the Builder runs then.
-    if (input.maybeBuild !== undefined && held === null) {
+    // another member waits on this run's claim: the stretch's last chunk
+    // lets go first, and the Builder runs then.
+    if (input.maybeBuild !== undefined && (held === null || claims?.awaited() !== true)) {
       const built = await input.maybeBuild();
       if (input.signal.aborted) return false;
       if (built) input.widget.startStage(WIDGET_STAGE, { batch: { done: batchOffset + done, total: batchTotal } });

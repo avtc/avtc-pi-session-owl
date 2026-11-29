@@ -259,6 +259,7 @@ export async function familyObservationsOf(
       const parts = await ownRecordsOf(key, sessionId, fs);
       const rescan = lastPlainRescanOf(parts);
       addVoided(parts, rescan, voided);
+      addVoided(parts, importerRescan, voided); // its copies elsewhere go too
       members.push({ key, parts, rescan });
     } catch (err) {
       log.warn(`fork reuse: the observations of ${key} could not be read: ${errDetail(err)}`);

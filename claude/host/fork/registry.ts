@@ -11,7 +11,7 @@ import { ledgerHealSettled } from "../start/ledger-heal.js";
 import { agentIdOfKey, conversationKey, getCachedConfigDir, sessionDirPath, sessionIdOfKey } from "../state.js";
 import type { FsAdapter } from "../storage/fs-adapter.js";
 import { foldLedger, type LedgerRecord, LedgerWriter } from "../storage/ledger.js";
-import { type MirroredRow, MirrorWriter } from "../storage/mirror.js";
+import { batchNameParts, type MirroredRow, MirrorWriter } from "../storage/mirror.js";
 import {
   getSessionStorage,
   loadedContextOf,
@@ -337,22 +337,39 @@ async function holdsDescriptor(files: ForkStoreFiles): Promise<boolean> {
   }
 }
 
+/** Whether a loop's directory holds turns of its own (mirror batches): its
+ *  first row was taken long ago — a spawn row now opens a later turn. */
+async function hadTurns(files: ForkStoreFiles): Promise<boolean> {
+  try {
+    return (await files.fs.listDir(files.dir)).some((name) => batchNameParts(name) !== null);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a spawn row is no fork's first row: the loop's base is known (a
+ *  descriptor written, or one still to be written), or the loop had turns. */
+async function isLaterRow(key: string, files: ForkStoreFiles): Promise<boolean> {
+  return unwritten.has(key) || (await holdsDescriptor(files)) || (await hadTurns(files));
+}
+
 /** How long a known fork's row waits for its base's restore (the row then
  *  bridges to the fork point); a slower restore goes on behind it, and the
  *  loop's loads wait for it as for any restore. */
 const KNOWN_RESTORE_WAIT_MS = 1000;
 
-/** A spawn row of a fork whose descriptor is already written (the row
- *  arrived again after the loop's handoff): its base is restored from the
+/** A spawn row that opens a later turn of the loop (its first row was
+ *  taken before — the row arrived again after the handoff, or the loop spawns
+ *  a fork of its own): its base is resolved as a resumed loop's, from its
  *  descriptor — a cut now would take in what the parent did since. A release
- *  overtaking the restore ends it. */
+ *  overtaking the resolution ends it. */
 async function restoreKnown(
   key: string,
   pending: ForkState,
   files: ForkStoreFiles,
   after: ForkDetectDeps["after"],
 ): Promise<ForkState> {
-  log.info(`fork: key=${key} holds a descriptor already — its base is restored from it`);
+  log.info(`fork: key=${key} is past its first row — its base is resolved as a resumed loop's`);
   forks.delete(key);
   const restoring = resolveOnce(key, files).then(
     () => undefined,
@@ -382,7 +399,7 @@ export function detectFork(key: string, toolUseId: string, deps: ForkDetectDeps)
   setState(key, pending);
   const run = (async (): Promise<ForkState> => {
     try {
-      if (deps.files !== undefined && (await holdsDescriptor(deps.files))) {
+      if (deps.files !== undefined && (await isLaterRow(key, deps.files))) {
         if (forks.get(key) !== pending) return forks.get(key) ?? pending;
         return await restoreKnown(key, pending, deps.files, deps.after);
       }

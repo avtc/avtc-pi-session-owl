@@ -257,6 +257,38 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
     expect(mirror?.rowByUuid("fm-1")).toBeDefined(); // the fork's own row stays
   });
 
+  test("a fork whose base was unavailable, opening a later turn with its own spawn, gets no base mid-life", async () => {
+    const forkP = await forkFamily("sess-r23", "fo");
+    await harness.dispatch("session.append", { ...row("fo-3", "assistant", [spawnBlock("toolu_fl")]), agentId: "fo" });
+    releaseFork(forkP);
+    harness.fsRefuse(`${hostState.sessionDirPath(configDir(), "sess-r23", "fo")}/${FORK_BASE_FILENAME}`);
+    harness.setAgentRoster([
+      { id: "fo", type: "fork" },
+      { id: "fl", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("fl-1", "assistant", [spawnBlock("toolu_fl")]), agentId: "fl" });
+    await settle();
+    harness.fsRefuse(null);
+    const keyL = hostState.conversationKey("sess-r23", "fl");
+    expect(forkStateOf(keyL)).toMatchObject({ status: "unavailable" });
+    // the fork works a turn on its own state, hands off, and its transcript
+    // opens with its reference
+    await harness.dispatch("session.append", { ...row("fl-2", "user", text("go on"), "prompt"), agentId: "fl" });
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fl" });
+    await handoff("sess-r23", "fl");
+    await harness.fsWrite(
+      "/t/sess-r23/subagents/agent-fl.jsonl",
+      `${JSON.stringify({ type: "fork-context-ref", parentSessionId: "sess-r23", parentLastUuid: "fo-2" })}\n`,
+    );
+    // its next turn opens with its own spawn of a fork
+    await harness.dispatch("session.append", { ...row("fl-3", "assistant", [spawnBlock("toolu_fz9")]), agentId: "fl" });
+    await settle();
+    expect(forkStateOf(keyL)?.status).not.toBe("ready");
+    expect(
+      await harness.fsRead(`${hostState.sessionDirPath(configDir(), "sess-r23", "fl")}/${FORK_BASE_FILENAME}`),
+    ).toBeUndefined();
+  });
+
   test("a parent directory read that misses the fork point (a rewrite under it) is taken once more", async () => {
     const forkA = await forkFamily("sess-r13", "ga");
     await harness.dispatch("session.append", { ...row("ga-3", "assistant", [spawnBlock("toolu_gb")]), agentId: "ga" });
@@ -558,6 +590,33 @@ describe("fork restore — through the register handlers", () => {
     await binding.pinCore();
     expect(served(readyBase(key))).toEqual(detected);
     expect(binding.graph()?.observations.get(O_INITIAL_PROMPT)?.summary).toBe("Build the demo");
+  });
+
+  test("a fork whose descriptor is still unwritten, opening a later turn with its own spawn, keeps its base — never cut again", async () => {
+    const descriptorPath = `${hostState.sessionDirPath("/cfg", "sess-r22", "fr")}/${FORK_BASE_FILENAME}`;
+    harness.fsRefuseWrite(descriptorPath); // its descriptor write keeps failing
+    try {
+      const key = await forkFamily("sess-r22", "fr");
+      const detected = served(readyBase(key));
+      // the parent writes on after the fork; the fork's transcript opens with its reference
+      peekSessionStorage("sess-r22")?.ledger.append("graph_delta", { n: "after the fork" }, "a2");
+      await harness.fsWrite(
+        "/t/sess-r22/subagents/agent-fr.jsonl",
+        `${JSON.stringify({ type: "fork-context-ref", parentSessionId: "sess-r22", parentLastUuid: "r0" })}\n`,
+      );
+      await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fr" });
+      await handoff("sess-r22", "fr");
+      // the resumed loop's first conversation row: its own spawn of a fork
+      await harness.dispatch("session.append", {
+        ...row("fr-3", "assistant", [spawnBlock("toolu_fg")]),
+        agentId: "fr",
+      });
+      await settle();
+      expect(served(readyBase(key))).toEqual(detected);
+      expect(JSON.stringify(readyBase(key).records)).not.toContain("after the fork");
+    } finally {
+      harness.fsRefuseWrite(null);
+    }
   });
 
   test("a known fork's spawn row arriving again restores its base from the descriptor — never a later cut", async () => {

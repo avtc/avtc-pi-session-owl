@@ -1720,12 +1720,25 @@ describe("runObserver — claims over a shared stretch", () => {
     ]);
   });
 
-  test("a stretch of several chunks stays claimed through all of them; no Builder pass runs before it is let go", async () => {
+  test("a stretch of several chunks stays claimed through all of them; unawaited, its Builder passes run as usual", async () => {
     const sessionId = "claims-multi";
     const FINE = { ...SETTINGS, observerThresholdTokens: 1 }; // one chunk per entry
     const rig = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
-    const probe = familyClaimsFor(sessionId, "probe");
-    const holderOfShared = () => probe.heldElsewhere(["t1", "t2"])?.key ?? null;
+    // the run's claims, watched without asking about them (an ask is a wait)
+    const inner = familyClaimsFor(sessionId, "main");
+    let holding = false;
+    const watched: FamilyClaims = {
+      ...inner,
+      claim(ids) {
+        const release = inner.claim(ids);
+        holding = true;
+        return () => {
+          holding = false;
+          release();
+        };
+      },
+    };
+    const holderOfShared = () => (holding ? "main" : null);
     const heldInCalls: Array<string | null> = [];
     const builds: Array<string | null> = [];
     const recordAs =
@@ -1742,7 +1755,7 @@ describe("runObserver — claims over a shared stretch", () => {
       unobserved: gapWith("m3"),
       splitAfter: SHARED,
       familyObservations: async () => new Map(),
-      familyClaims: familyClaimsFor(sessionId, "main"),
+      familyClaims: watched,
       maybeBuild: async () => {
         builds.push(holderOfShared());
         return false;
@@ -1752,8 +1765,71 @@ describe("runObserver — claims over a shared stretch", () => {
       runStageFn: fx.runner,
     });
     expect(heldInCalls).toEqual(["main", "main", null]); // both shared chunks under the claim
-    expect(builds.every((holder) => holder === null)).toBe(true);
+    // nobody waits on the claim: the Builder runs after every chunk, the
+    // first one still under it
+    expect(builds).toEqual(["main", null, null]);
+  });
+
+  test("while a member waits on a stretch's claim, no Builder pass runs before the claim is let go", async () => {
+    const sessionId = "claims-awaited";
+    const FINE = { ...SETTINGS, observerThresholdTokens: 1 }; // one chunk per entry
+    const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
+    // main's claims, watched without asking about them (an ask is a wait)
+    const inner = familyClaimsFor(sessionId, "main");
+    let holding = false;
+    const watched: FamilyClaims = {
+      ...inner,
+      claim(ids) {
+        const release = inner.claim(ids);
+        holding = true;
+        return () => {
+          holding = false;
+          release();
+        };
+      },
+    };
+    const holderOfShared = () => (holding ? "main" : null);
+    const builds: Array<string | null> = [];
+    const inCall = opener();
+    const gate = opener();
+    const mainFx = makeRunner([gated(inCall, gate.opened, "t1"), recordsIds(["t2"]), recordsIds(["m3"])], true, "main");
+    const forkFx = makeRunner([recordsIds(["f3"])], true, "fork");
+    const mainRun = runObserver({
+      core: main.core,
+      store: main.store,
+      settings: FINE,
+      unobserved: gapWith("m3"),
+      splitAfter: SHARED,
+      familyObservations: familyOf(fork, "fork"),
+      familyClaims: watched,
+      maybeBuild: async () => {
+        builds.push(holderOfShared());
+        return false;
+      },
+      signal: new AbortController().signal,
+      widget: NO_OP_WIDGET,
+      runStageFn: mainFx.runner,
+    });
+    await inCall.opened;
+    const forkWaits = waitingOf("fork");
+    const forkRun = observeAs(
+      fork,
+      "fork",
+      sessionId,
+      gapWith("f3"),
+      SHARED,
+      forkFx,
+      familyOf(main, "main"),
+      new AbortController().signal,
+      FINE,
+    );
+    await forkWaits;
+    gate.open();
+    await Promise.all([mainRun, forkRun]);
+    expect(builds.every((holder) => holder === null)).toBe(true); // none under the awaited claim
     expect(builds.length).toBeGreaterThan(0);
+    expect(forkFx.calls).toHaveLength(1); // the fork imported the stretch
   });
 
   test("a conversation's own stretch never claims and never waits", async () => {

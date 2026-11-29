@@ -101,7 +101,7 @@ describe("prepareStoreContext — inherited records", () => {
     expect(ids(prepared.recordsRef.flushed)).toEqual(["p-main:1"]);
   });
 
-  test("an inherited parts snapshot loads from its writer's directory; the fork's own resolve from its own", async () => {
+  test("an inherited parts snapshot loads from its writer's directory, never the fork's", async () => {
     await fs.writeText(`${PARENT}/snap-y-1-of-1.json`, '{"type":"session-owl","version":"v1","from":"parent"}');
     const text = '{"type":"session-owl","version":"v1","from":"parent"}';
     const summaryText = "Summary of the parent's earlier work";

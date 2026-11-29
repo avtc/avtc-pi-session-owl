@@ -43,9 +43,12 @@ export interface FamilyClaims {
   /** How many claims the other members have released so far — a change means
    *  they may have persisted observations since it was last read. */
   othersReleased(): number;
+  /** Whether another member waits on a claim this conversation holds. */
+  awaited(): boolean;
 }
 
 const NONE_RELEASED = 0;
+const NONE_WAITING = 0;
 const sessions = new Map<string, SessionClaims>();
 
 function claimsOf(sessionId: string): SessionClaims {
@@ -89,6 +92,7 @@ export function familyClaimsFor(sessionId: string, key: string): FamilyClaims {
       };
     },
     othersReleased: () => state.released - (state.releasedBy.get(key) ?? NONE_RELEASED),
+    awaited: () => [...state.live].some((claim) => claim.key === key && claim.waiters.length > NONE_WAITING),
   };
 }
 

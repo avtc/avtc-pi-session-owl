@@ -24,6 +24,7 @@ export function createHarness() {
   let dispatchDepth = 0;
 
   const writeRefusals = new Set<string>();
+  const statRefusals = new Set<string>();
   const fsNoun = {
     write: async (path: string, text: string) => {
       for (const prefix of writeRefusals) if (path.startsWith(prefix)) throw new Error("write refused (test)");
@@ -57,6 +58,8 @@ export function createHarness() {
     },
     exists: async (path: string) => files.has(path),
     stat: async (path: string) => {
+      // a held file (a scanner, a sync client): the stat fails, the file is there
+      if (statRefusals.has(path)) throw new Error(`EBUSY: resource busy or locked, stat '${path}'`);
       if (!files.has(path)) throw new Error(`ENOENT: ${path}`);
       return {
         size: (files.get(path) ?? "").length,
@@ -481,6 +484,11 @@ export function createHarness() {
     fsRefuseWrite: (prefix: string | null) => {
       if (prefix === null) writeRefusals.clear();
       else writeRefusals.add(prefix);
+    },
+    /** Make stats of a path fail as a held file's do (null clears). */
+    fsRefuseStat: (path: string | null) => {
+      if (path === null) statRefusals.clear();
+      else statRefusals.add(path);
     },
     sessionApiArmed: () => sessionApiMessages !== null,
     sessionAgentApi: {

@@ -179,7 +179,11 @@ const pluginLog = files3
   .map((p) => readFileSync(p, "utf8"))
   .join("\n");
 // the session and the fork, by their transcripts' file names
-const forkTranscript = files3.find((p) => /[\\/]subagents[\\/]agent-[^\\/]+\.jsonl$/.test(p));
+// (the fork's: the subagent transcript holding its recall — stage agents
+// may have transcripts of their own)
+const forkTranscript = files3.find(
+  (p) => /[\\/]subagents[\\/]agent-[^\\/]+\.jsonl$/.test(p) && readFileSync(p, "utf8").includes(TU_FORK_RECALL),
+);
 const mainTranscript = files3.find((p) => /[\\/]projects[\\/][^\\/]+[\\/][^\\/]+\.jsonl$/.test(p));
 const agentId = forkTranscript?.match(/agent-([^\\/]+)\.jsonl$/)?.[1] ?? "<none>";
 const sessionId = mainTranscript?.match(/([^\\/]+)\.jsonl$/)?.[1] ?? "<none>";

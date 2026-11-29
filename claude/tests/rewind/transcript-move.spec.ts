@@ -98,6 +98,27 @@ describe("a transcript moved into another projects directory", () => {
     expect(hostState.getCurrentTranscriptPath()).toBe(to);
   });
 
+  test("a transcript whose stat fails while it is there is never taken for moved — not even with a copy elsewhere", async () => {
+    const held = "/cfg/projects/E--held/sess-held.jsonl";
+    await harness.fsWrite(held, jsonl(fileRow("h1", null, "hello")));
+    await harness.fsWrite("/cfg/projects/E--held--copy/sess-held.jsonl", jsonl(fileRow("h1", null, "hello")));
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-held", transcript_path: held });
+    harness.fsRefuseStat(held); // a scanner holds the file
+    try {
+      await harness.dispatch("session.append", promptRow("h1", "hello"));
+      await turn();
+      // a main-conversation load too
+      const binding = getBinding("sess-held", "sess-held", null);
+      binding.reprepareStore();
+      await binding.pinCore();
+      await vi.waitFor(() => expect(logged.join("\n")).toMatch(/live chain/), { timeout: 2000, interval: 5 });
+    } finally {
+      harness.fsRefuseStat(null);
+    }
+    expect(hostState.getCurrentTranscriptPath()).toBe(held);
+    expect(logged.join("\n")).not.toMatch(/transcript moved/);
+  });
+
   test("a transcript found nowhere keeps the path the session start supplied", async () => {
     const gone = "/cfg/projects/E--work/sess-gone.jsonl";
     await harness.fsWrite("/cfg/projects/E--other/another-session.jsonl", jsonl(fileRow("x1", null, "other")));

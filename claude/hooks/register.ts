@@ -735,7 +735,7 @@ async function onClassicSessionStart($: any, e: AnyEvent, next: Next) {
             } catch (err) {
               // an absent file is the contract's null — anything else must
               // reject so the library turns its read-skip guard off entirely
-              if (/ENOENT|no such file/i.test(errText(err))) return null;
+              if (isMissingFileError(err)) return null;
               throw err;
             }
           },
@@ -2788,7 +2788,7 @@ async function onClassicSubagentStop(_$: any, e: AnyEvent, next: Next) {
   const sessionId = typeof e.session_id === "string" ? e.session_id : "";
   // a machinery loop (a stage agent) never served a conversation: no handoff
   if (agentId !== "" && sessionId !== "" && !bridge.isMachineryLoop(agentId)) {
-    const key = `${sessionId}|${agentId}`;
+    const key = state.conversationKey(sessionId, agentId);
     // from now on a load of the loop is transient (its last pins still
     // come); a loop whose turn already ended (its capture went) is back at
     // its next row
