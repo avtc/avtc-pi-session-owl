@@ -55,6 +55,11 @@ export function getCapture(key: string): ConversationCapture | undefined {
   return captures.get(key);
 }
 
+/** Every resident capture, in creation order (the fork's parent lookup). */
+export function residentCaptures(): ConversationCapture[] {
+  return [...captures.values()];
+}
+
 /**
  * The session.append body. `isOwlLoop(agentId)` decides the stage-spawn skip
  * (the spawn registry predicate, injected). Returns false when the row was

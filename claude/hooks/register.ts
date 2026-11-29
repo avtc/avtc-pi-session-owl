@@ -67,6 +67,7 @@ import type { TimelineEvent } from "../host/conflicts/timeline.js";
 import { parseTimelines } from "../host/conflicts/timeline.js";
 import { evictResidentConversation, getCore, reloadCoreFor } from "../host/core-instances.js";
 import * as bridge from "../host/engine-bridge.js";
+import { forkStepForRow, releaseAllForks } from "../host/fork/registry.js";
 import { installYieldLane } from "../host/graph/regex-sandbox.js";
 import { mergePaneKeybindings } from "../host/keys/pane-bindings.js";
 import { initLogConsumer } from "../host/log/consumer.js";
@@ -1390,6 +1391,17 @@ async function onSessionAppend($: any, e: AnyEvent, next: Next) {
         // Owl's own stage runs were handled above; the main loop has no agentId.
       } else {
         const conv = state.ensureConversation(sessionId, agentId);
+        // a fork loop's base is resolved before its first row is captured
+        // (a later row waits for that resolution)
+        if (agentId !== null) {
+          await forkStepForRow(conv.key, sessionId, agentId, e as unknown as ClaudeRow, {
+            sessionTranscriptPath: state.getCurrentTranscriptPath(),
+            readText: (p) => bridge.currentServices().fsRead(p),
+            after: (ms, fn) => {
+              bridge.currentServices().clockAfter(ms, fn);
+            },
+          });
+        }
         const captured = captureAppend(
           conv.key,
           e as unknown as ClaudeRow,
@@ -1444,6 +1456,7 @@ async function teardownSessions(opts: { flush: boolean }): Promise<void> {
   // that outlived its last turn flush) are written, THEN the assemblies go
   if (opts.flush) await flushAllSessionStorage();
   releaseAllCaptures();
+  releaseAllForks();
   releaseAllSessionStorage();
   releaseAllBindings();
   clearAllStageRuns();
