@@ -153,6 +153,18 @@ export function onePerSession<T>(configDir: string, sessionId: string, run: () =
   return started;
 }
 
+/** Resolves once the session's in-flight store rewrite (if any) settled —
+ *  a reader of the session's files waits here instead of racing a rewrite
+ *  (it never joins the lane: the lane's result belongs to its rewriters). */
+export async function sessionLaneSettled(configDir: string, sessionId: string): Promise<void> {
+  const inFlight = sessionLane.get(`${configDir}|${sessionId}`);
+  if (inFlight === undefined) return;
+  await inFlight.then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
 async function compactOnce(
   deps: {
     runProcess: (argv: string[]) => Promise<{ stdout: string; exitCode: number }>;

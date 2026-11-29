@@ -130,6 +130,28 @@ export interface ForkBaseInputs {
   createdAt: number;
 }
 
+/** The parent's base records (each with its writer directory) joined by the
+ *  parent's own records within the mark — an own record repeating an
+ *  inherited identity (a loaded fork parent serves its base too) counts once. */
+function joinRecords(
+  parentBase: ForkBase | null,
+  ownRecords: readonly LedgerRecord[],
+  hw: HighWater,
+): { records: readonly LedgerRecord[]; inheritedDirs: ReadonlyMap<string, string> } {
+  const byId = new Map<string, LedgerRecord>();
+  const inheritedDirs = new Map<string, string>();
+  for (const r of parentBase?.records ?? []) {
+    const id = recordIdOf(r);
+    byId.set(id, r);
+    if (parentBase !== null) inheritedDirs.set(id, partsDirOf(parentBase, r));
+  }
+  for (const r of withinHighWater(ownRecords, hw)) {
+    const id = recordIdOf(r);
+    if (!byId.has(id)) byId.set(id, r);
+  }
+  return { records: Object.freeze([...byId.values()]), inheritedDirs };
+}
+
 /** Assemble a frozen base from the parent's state at the fork moment. */
 export function forkBaseFrom(inputs: ForkBaseInputs): ForkBase {
   const own = highWaterOf(inputs.ownRecords, inputs.live);
@@ -139,17 +161,7 @@ export function forkBaseFrom(inputs: ForkBaseInputs): ForkBase {
     const prior = hw[producer];
     hw[producer] = prior === undefined ? seq : Math.max(prior, seq);
   }
-  const byId = new Map<string, LedgerRecord>();
-  const inheritedDirs = new Map<string, string>();
-  for (const r of inherited?.records ?? []) {
-    const id = recordIdOf(r);
-    byId.set(id, r);
-    if (inherited !== null) inheritedDirs.set(id, partsDirOf(inherited, r));
-  }
-  for (const r of withinHighWater(inputs.ownRecords, hw)) {
-    const id = recordIdOf(r);
-    if (!byId.has(id)) byId.set(id, r);
-  }
+  const { records, inheritedDirs } = joinRecords(inherited, inputs.ownRecords, hw);
   return Object.freeze({
     parentKey: inputs.point.parentKey,
     parentSessionId: inputs.parentSessionId,
@@ -157,10 +169,42 @@ export function forkBaseFrom(inputs: ForkBaseInputs): ForkBase {
     parentLastUuid: inputs.point.parentLastUuid,
     hw: Object.freeze(hw),
     rows: inputs.rows,
-    records: Object.freeze([...byId.values()]),
+    records,
     parentDir: inputs.parentDir,
     inheritedDirs,
     createdAt: inputs.createdAt,
+  });
+}
+
+export interface RestoredBaseInputs {
+  descriptor: ForkDescriptor;
+  parentKey: string;
+  parentDir: string;
+  /** The parent's served rows through the descriptor's fork point. */
+  rows: readonly MirroredRow[];
+  /** The parent's records as it serves them now (cut by the descriptor's
+   *  mark: everything the parent wrote after the fork moment drops). */
+  records: readonly LedgerRecord[];
+  /** The parent's own base when the parent is itself a fork. */
+  parentBase: ForkBase | null;
+}
+
+/** Re-assemble a base from its descriptor: the descriptor's mark cuts the
+ *  parent's records as they are served now. */
+export function restoredBaseFrom(inputs: RestoredBaseInputs): ForkBase {
+  const d = inputs.descriptor;
+  const { records, inheritedDirs } = joinRecords(inputs.parentBase, inputs.records, d.hw);
+  return Object.freeze({
+    parentKey: inputs.parentKey,
+    parentSessionId: d.parentSessionId,
+    parentAgentId: d.parentAgentId,
+    parentLastUuid: d.parentLastUuid,
+    hw: Object.freeze({ ...d.hw }),
+    rows: inputs.rows,
+    records,
+    parentDir: inputs.parentDir,
+    inheritedDirs,
+    createdAt: d.createdAt,
   });
 }
 

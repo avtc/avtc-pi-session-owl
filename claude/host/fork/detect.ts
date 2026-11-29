@@ -116,13 +116,14 @@ export interface ParentCandidate {
 }
 
 /** Where a fork buds off: the parent conversation and its last row the fork
- *  inherits. `basis` names which value won; `derivedUuid`/`refUuid` keep
- *  both for the file log (a mismatch is worth a line). */
+ *  inherits. `basis` names which value won ("descriptor": read back from the
+ *  fork's descriptor on a restore); `derivedUuid`/`refUuid` keep both for the
+ *  file log (a mismatch is worth a line). */
 export interface ForkPoint {
   parentKey: string;
   parentAgentId: string | null;
   parentLastUuid: string;
-  basis: "derived" | "ref";
+  basis: "derived" | "ref" | "descriptor";
   derivedUuid: string | null;
   refUuid: string | null;
 }

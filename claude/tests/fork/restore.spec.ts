@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
+
+// A fork resumed after its handoff restores its base from its descriptor:
+// the parent's served state cut with the descriptor's mark — from the
+// parent's memory when its context is loaded, else from its directory (a
+// parent fork's own base restored the same way, down to the main
+// conversation). The restored base equals the one the detection cut. A
+// missing ancestor leaves the fork its own state; while a base resolves the
+// fork holds its initial-prompt capture and its triggers.
+import { beforeEach, describe, expect, test } from "vitest";
+import { O_INITIAL_PROMPT } from "../../core/src/types.js";
+import { FORK_BASE_FILENAME, type ForkBase, partsDirOf } from "../../host/fork/base.js";
+import { detectFork, forkBaseFor, forkStateOf, releaseFork } from "../../host/fork/registry.js";
+import { getBinding } from "../../host/runs/bind.js";
+import * as hostState from "../../host/state.js";
+import { getSessionStorage, peekSessionStorage } from "../../host/storage/session-storage.js";
+import { createHarness } from "../helpers/harness.js";
+
+const harness = createHarness();
+
+beforeEach(async () => {
+  await harness.load();
+  harness.env.set("CLAUDE_CONFIG_DIR", "/cfg");
+});
+
+const spawnBlock = (id: string) => ({
+  type: "tool_use",
+  id,
+  name: "Agent",
+  input: { description: "probe", subagent_type: "fork", prompt: "look around" },
+});
+
+function row(uuid: string, type: "user" | "assistant", content: unknown[], door = "assistant") {
+  return { uuid, door, origin: { kind: type === "user" ? "composer" : "model" }, message: { type, content } };
+}
+
+const text = (t: string) => [{ type: "text", text: t }];
+const settle = () => new Promise((r) => setTimeout(r, 20));
+
+function configDir(): string {
+  const dir = hostState.getCachedConfigDir();
+  if (dir === null) throw new Error("config dir resolved");
+  return dir;
+}
+
+/** Main captures its initial prompt (its context loads at that pin), then
+ *  works up to the spawning message; the fork's first two rows follow. */
+async function forkFamily(sessionId: string, agentId: string): Promise<string> {
+  await harness.dispatch("classic.SessionStart", { session_id: sessionId, transcript_path: `/t/${sessionId}.jsonl` });
+  await harness.dispatch("session.append", row("p0", "user", text("Build the demo"), "prompt"));
+  await harness.dispatch("turn.complete", { answer: "ok", isAborted: false });
+  await harness.dispatch(
+    "session.append",
+    row("r0", "user", [{ type: "tool_result", tool_use_id: "t0", content: "ok" }], "tool-result"),
+  );
+  await harness.dispatch("session.append", row("a1", "assistant", [{ type: "thinking", thinking: "a" }]));
+  await harness.dispatch("session.append", row("a2", "assistant", [spawnBlock(`toolu_${agentId}`)]));
+  harness.setAgentRoster([{ id: agentId, type: "fork" }]);
+  await harness.dispatch("session.append", {
+    ...row(`${agentId}-1`, "assistant", [spawnBlock(`toolu_${agentId}`)]),
+    agentId,
+  });
+  await harness.dispatch("session.append", {
+    ...row(`${agentId}-2`, "user", text("Your directive: look around"), "prompt"),
+    agentId,
+  });
+  await settle(); // a later cut and the descriptor write run behind the row
+  return hostState.conversationKey(sessionId, agentId);
+}
+
+async function handoff(sessionId: string, agentId: string): Promise<void> {
+  await harness.dispatch("classic.SubagentStop", {
+    session_id: sessionId,
+    agent_id: agentId,
+    agent_transcript_path: `/t/${sessionId}/subagents/agent-${agentId}.jsonl`,
+    agent_type: "fork",
+    stop_hook_active: false,
+  });
+  await settle(); // the eviction runs behind the loop's run lock
+}
+
+function readyBase(key: string): ForkBase {
+  const state = forkStateOf(key);
+  if (state?.status !== "ready") throw new Error(`ready expected for ${key}, got ${state?.status}`);
+  return state.base;
+}
+
+/** What a base serves: its rows, its records (each with the directory its
+ *  parts resolve from), its mark and its identity. */
+function served(base: ForkBase | null) {
+  if (base === null) return null;
+  return {
+    parentKey: base.parentKey,
+    parentLastUuid: base.parentLastUuid,
+    parentDir: base.parentDir,
+    createdAt: base.createdAt,
+    hw: base.hw,
+    rows: base.rows.map((r) => r.uuid),
+    records: base.records.map((r) => `${r.producerId}:${r.seq}@${partsDirOf(base, r)}`).sort(),
+  };
+}
+
+function filesOf(key: string): ReturnType<typeof getSessionStorage> {
+  const [sessionId, agentId] = key.split("|");
+  return getSessionStorage(key, sessionId ?? "", agentId ?? null);
+}
+
+async function dirText(dir: string): Promise<string> {
+  const parts: string[] = [];
+  for (const p of harness.fsPaths().filter((path) => path.startsWith(`${dir}/`))) {
+    parts.push((await harness.fsRead(p)) ?? "");
+  }
+  return parts.join("\n");
+}
+
+describe("fork restore — a resumed fork's base from its descriptor", () => {
+  test("the parent's context loaded: restored from its memory, the base the detection cut", async () => {
+    const key = await forkFamily("sess-r1", "fr");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fr" });
+    await handoff("sess-r1", "fr");
+    expect(forkStateOf(key)).toBeUndefined();
+    const restored = await forkBaseFor(key, filesOf(key));
+    expect(served(restored)).toEqual(detected);
+    expect(forkStateOf(key)).toMatchObject({ status: "ready", toolUseId: null, point: { basis: "descriptor" } });
+  });
+
+  test("the parent's context not loaded: restored from its directory (with its unflushed rows), the same base", async () => {
+    const key = await forkFamily("sess-r2", "fs");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fs" });
+    await handoff("sess-r2", "fs");
+    const mainStorage = peekSessionStorage(hostState.conversationKey("sess-r2", null));
+    if (mainStorage === undefined) throw new Error("main storage resident");
+    mainStorage.sharedPrepared = null; // main's context re-prepares
+    const restored = await forkBaseFor(key, filesOf(key));
+    expect(served(restored)).toEqual(detected);
+  });
+
+  test("a fork of a fork restores through its parent fork's descriptor down to main", async () => {
+    const forkA = await forkFamily("sess-r3", "fa");
+    // fork A works, writes a record of its own, then spawns fork B mid-loop
+    await harness.dispatch("session.append", {
+      ...row("fa-3", "assistant", [{ type: "thinking", thinking: "plan" }]),
+      agentId: "fa",
+    });
+    await harness.dispatch("session.append", { ...row("fa-4", "assistant", [spawnBlock("toolu_fb")]), agentId: "fa" });
+    const storageA = peekSessionStorage(forkA);
+    if (storageA === undefined) throw new Error("fork A storage resident");
+    storageA.ledger.append("graph_delta", { n: "a-own" }, "fa-2");
+    await storageA.ledger.flush();
+    harness.setAgentRoster([
+      { id: "fa", type: "fork" },
+      { id: "fb", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("fb-1", "assistant", [spawnBlock("toolu_fb")]), agentId: "fb" });
+    await settle();
+    const forkB = hostState.conversationKey("sess-r3", "fb");
+    const baseB = readyBase(forkB);
+    expect(baseB.parentKey).toBe(forkA);
+    expect(baseB.rows.map((r) => r.uuid)).toEqual(["p0", "r0", "fa-1", "fa-2"]);
+    expect(baseB.records.map((r) => (r.payload as { n?: string } | null)?.n)).toContain("a-own");
+    const detected = served(baseB);
+
+    // both loops end and hand off: neither is resident any more
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fb" });
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fa" });
+    await handoff("sess-r3", "fb");
+    await handoff("sess-r3", "fa");
+    expect(peekSessionStorage(forkA)).toBeUndefined();
+
+    const restored = await forkBaseFor(forkB, filesOf(forkB));
+    expect(served(restored)).toEqual(detected);
+    expect(forkStateOf(forkA)).toBeUndefined(); // an ancestor's restore registers nothing
+  });
+
+  test("an ancestor gone: the base is unavailable and the fork serves its own state", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-r4", transcript_path: "/t/sess-r4.jsonl" });
+    const key = hostState.conversationKey("sess-r4", "fg");
+    const forkDir = hostState.sessionDirPath(configDir(), "sess-r4", "fg");
+    await harness.fsWrite(
+      `${forkDir}/${FORK_BASE_FILENAME}`,
+      JSON.stringify({
+        v: 1,
+        parentSessionId: "sess-r4",
+        parentAgentId: "ghost",
+        parentLastUuid: "x1",
+        hw: {},
+        createdAt: 1,
+      }),
+    );
+    expect(await forkBaseFor(key, filesOf(key))).toBeNull();
+    expect(forkStateOf(key)).toMatchObject({ status: "unavailable" });
+  });
+
+  test("a loop without a descriptor is remembered as no fork until its handoff", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-r5", transcript_path: "/t/sess-r5.jsonl" });
+    const key = hostState.conversationKey("sess-r5", "plain");
+    expect(await forkBaseFor(key, filesOf(key))).toBeNull();
+    expect(forkStateOf(key)).toBeUndefined();
+    // a descriptor appearing later is not read again until the handoff
+    const forkDir = hostState.sessionDirPath(configDir(), "sess-r5", "plain");
+    await harness.fsWrite(
+      `${forkDir}/${FORK_BASE_FILENAME}`,
+      JSON.stringify({
+        v: 1,
+        parentSessionId: "sess-r5",
+        parentAgentId: null,
+        parentLastUuid: "x1",
+        hw: {},
+        createdAt: 1,
+      }),
+    );
+    expect(await forkBaseFor(key, filesOf(key))).toBeNull();
+    expect(forkStateOf(key)).toBeUndefined();
+    releaseFork(key);
+    expect(await forkBaseFor(key, filesOf(key))).toBeNull(); // read now: main serves no row x1
+    expect(forkStateOf(key)).toMatchObject({ status: "unavailable" });
+  });
+});
+
+describe("fork restore — through the register handlers", () => {
+  test("a resumed fork's turn serves the parent's initial prompt and records none of its own", async () => {
+    const key = await forkFamily("sess-r6", "fe");
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fe" });
+    await handoff("sess-r6", "fe");
+    // the resume: the fork's next prompt arrives, then a model step
+    await harness.dispatch("session.append", {
+      ...row("fe-3", "user", text("and one more thing"), "prompt"),
+      agentId: "fe",
+    });
+    await harness.dispatch("session.append", { ...row("fe-4", "assistant", text("on it")), agentId: "fe" });
+    await harness.dispatch("turn.step", { turnId: "t-fe", index: 0, agentId: "fe", model: "m" });
+    expect(forkStateOf(key)).toMatchObject({ status: "ready", point: { basis: "descriptor" } });
+    const binding = getBinding(key, "sess-r6", "fe");
+    await binding.pinCore();
+    expect(binding.graph()?.observations.get(O_INITIAL_PROMPT)?.summary).toBe("Build the demo");
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fe" });
+    const forkDir = hostState.sessionDirPath(configDir(), "sess-r6", "fe");
+    expect(await dirText(forkDir)).not.toContain(O_INITIAL_PROMPT);
+  });
+
+  test("while a fork's base is PENDING its boundaries capture nothing; once it settles they run", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-r7", transcript_path: "/t/sess-r7.jsonl" });
+    const key = hostState.conversationKey("sess-r7", "fq");
+    // a detection neither source answers, whose re-reads never come
+    void detectFork(key, "toolu_unknown", {
+      candidates: () => [],
+      transcriptPath: null,
+      readText: () => Promise.reject(new Error("absent")),
+      after: () => {},
+      cutBase: () => ({ kind: "none", reason: "unused" }),
+      persist: () => Promise.resolve(),
+    });
+    await settle();
+    expect(forkStateOf(key)?.status).toBe("pending");
+    await harness.dispatch("session.append", {
+      ...row("fq-1", "user", text("fork boilerplate"), "prompt"),
+      agentId: "fq",
+    });
+    await harness.dispatch("turn.step", { turnId: "t-fq", index: 0, agentId: "fq", model: "m" });
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fq" });
+    const forkDir = hostState.sessionDirPath(configDir(), "sess-r7", "fq");
+    expect(await dirText(forkDir)).not.toContain(O_INITIAL_PROMPT);
+    // the base settles (here: none — the fork serves its own state)
+    releaseFork(key);
+    await harness.dispatch("session.append", { ...row("fq-2", "user", text("next"), "prompt"), agentId: "fq" });
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fq" });
+    expect(await dirText(forkDir)).toContain(O_INITIAL_PROMPT);
+  });
+});

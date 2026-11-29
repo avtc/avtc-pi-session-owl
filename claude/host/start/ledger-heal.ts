@@ -54,6 +54,17 @@ export async function runLedgerHeal(
 
 const inflight = new Map<string, Promise<LedgerHealReport>>();
 
+/** Resolves once the directory's in-flight heal (if any) settled — a reader
+ *  of the directory's files waits here instead of racing the rewrite. */
+export async function ledgerHealSettled(sessionDir: string): Promise<void> {
+  const inFlight = inflight.get(sessionDir);
+  if (inFlight === undefined) return;
+  await inFlight.then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
 async function healOnce(
   deps: {
     runProcess: (argv: string[]) => Promise<{ stdout: string; exitCode: number }>;

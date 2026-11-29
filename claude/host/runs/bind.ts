@@ -63,7 +63,7 @@ import { type CoreHandle, getCore } from "../core-instances.js";
 import type { StageDumpLocation } from "../dumps/module.js";
 import * as bridge from "../engine-bridge.js";
 import { partsDirOf } from "../fork/base.js";
-import { forkStateOf } from "../fork/registry.js";
+import { forkBaseFor } from "../fork/registry.js";
 import { type ConfirmFn, makeNotifyAdapter } from "../notify/adapter.js";
 import { checkpointService } from "../rewind/checkpoint-service.js";
 import { getInstalledSettingsHandle, PORT_DEFAULTS_CONFIG } from "../settings/consumer.js";
@@ -229,9 +229,9 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
       // loop's rows arrive through its own capture and its batches live in
       // its own directory: its load is mirror-only.
       const isMainLoop = agentId === null;
-      // a fork loop serves its base ahead of its own state
-      const fork = isMainLoop ? undefined : forkStateOf(key);
-      const base = fork?.status === "ready" ? fork.base : null;
+      // a fork loop serves its base ahead of its own state (a pending base
+      // is awaited, a resumed fork's restored from its descriptor)
+      const base = isMainLoop ? null : await forkBaseFor(key, storage);
       const loaded = await loadStoreState(storage.mirror, storage.ledger, {
         sessionId,
         runAnchor: storage.runAnchor,

@@ -67,7 +67,7 @@ import type { TimelineEvent } from "../host/conflicts/timeline.js";
 import { parseTimelines } from "../host/conflicts/timeline.js";
 import { evictResidentConversation, getCore, reloadCoreFor } from "../host/core-instances.js";
 import * as bridge from "../host/engine-bridge.js";
-import { forkStepForRow, releaseAllForks, releaseFork } from "../host/fork/registry.js";
+import { forkStepForRow, isForkPending, releaseAllForks, releaseFork } from "../host/fork/registry.js";
 import { installYieldLane } from "../host/graph/regex-sandbox.js";
 import { mergePaneKeybindings } from "../host/keys/pane-bindings.js";
 import { initLogConsumer } from "../host/log/consumer.js";
@@ -1687,20 +1687,27 @@ async function* onTurnStep($: any, e: AnyEvent, next: any) {
       (boundaryAgentId === null || (!bridge.isMachineryLoop(boundaryAgentId) && !state.subagentsFullyDisabled()))
     ) {
       const boundaryKey = state.conversationKey(boundarySessionId, boundaryAgentId);
-      // A subagent loop seeds + captures at ITS step boundary too: its
-      // observer/builder runs before the first turn.complete ever arrives
-      // (pi parity — a subagent process starts its session seeded). Owl's
-      // own stage loops never reach this branch (the registry predicate).
-      if (boundaryAgentId !== null && state.isOwlEnabled() && !state.isBootstrapBlocked()) {
-        try {
-          await getBinding(boundaryKey, boundarySessionId, boundaryAgentId).captureInitialPromptForTurn();
-        } catch (err) {
-          report("initial-prompt capture failed", err);
+      if (boundaryAgentId !== null && isForkPending(boundaryKey)) {
+        // a fork whose base still resolves holds its capture and triggers:
+        // a capture now would record the fork's own opening as its initial
+        // prompt; the next boundary runs on the base
+        log.info(`trigger [${boundaryKey}]: observe=skip (reason=the fork's base is still resolving)`);
+      } else {
+        // A subagent loop seeds + captures at ITS step boundary too: its
+        // observer/builder runs before the first turn.complete ever arrives
+        // (pi parity — a subagent process starts its session seeded). Owl's
+        // own stage loops never reach this branch (the registry predicate).
+        if (boundaryAgentId !== null && state.isOwlEnabled() && !state.isBootstrapBlocked()) {
+          try {
+            await getBinding(boundaryKey, boundarySessionId, boundaryAgentId).captureInitialPromptForTurn();
+          } catch (err) {
+            report("initial-prompt capture failed", err);
+          }
         }
+        onStepBoundary(getBinding(boundaryKey, boundarySessionId, boundaryAgentId).triggerDeps(), {
+          agentId: boundaryAgentId ?? undefined,
+        });
       }
-      onStepBoundary(getBinding(boundaryKey, boundarySessionId, boundaryAgentId).triggerDeps(), {
-        agentId: boundaryAgentId ?? undefined,
-      });
     }
   } catch (err) {
     report("turn-step trigger arm failed", err);
@@ -1854,7 +1861,11 @@ async function onTurnComplete($: any, e: AnyEvent, next: Next) {
       // runs a subagent as its own process, where the session start seeds
       // the goal natively); owl's own stage loops keep the own-run
       // exclusion — their rows are dump output, never mirrored conversation.
+      // A fork whose base still resolves holds its capture and its stages
+      // (the next boundary runs on the base).
+      const forkPending = agentId !== null && isForkPending(key);
       if (
+        !forkPending &&
         state.isOwlEnabled() &&
         !state.isBootstrapBlocked() &&
         (agentId === null || (!bridge.isMachineryLoop(agentId) && !state.subagentsFullyDisabled()))
@@ -1882,6 +1893,8 @@ async function onTurnComplete($: any, e: AnyEvent, next: Next) {
           log.info(
             `trigger [${key}]: observe=skip (reason=rewind verdict application pending — this boundary's stages defer to the next)`,
           );
+        } else if (forkPending) {
+          log.info(`trigger [${key}]: observe=skip (reason=the fork's base is still resolving)`);
         } else {
           // The boundary gate: launch stages only at a completion that
           // concluded a real round — new assistant rows since the last
