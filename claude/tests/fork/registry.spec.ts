@@ -17,12 +17,14 @@ import {
   DESCRIPTOR_WRITE_RETRY_MS,
   detectFork,
   FORK_REF_RETRY_MS,
+  forkBaseFor,
   forkGate,
   forkPointsOf,
   forkStateOf,
   isForkPending,
   releaseFork,
 } from "../../host/fork/registry.js";
+import { createMemoryFs } from "../../host/storage/fs-adapter.js";
 import type { MirroredRow } from "../../host/storage/mirror.js";
 
 function row(uuid: string, parentUuid: string | null, type: "user" | "assistant", content: unknown[]): ClaudeRow {
@@ -158,6 +160,27 @@ describe("fork registry — detection at the first row", () => {
     const state = await detectFork("s|f1", "toolu_X", deps(io));
     expect(state.status).toBe("unavailable");
     expect(isForkPending("s|f1")).toBe(false);
+  });
+
+  test("a transcript whose first line is written and is no reference settles at once — no re-reads", async () => {
+    // a loop's own later spawn of a fork, taken for its first row: its
+    // transcript starts with its own first turn, never a fork reference
+    io.candidates = [];
+    io.files.set(
+      "/t/s/subagents/agent-f1.jsonl",
+      `${JSON.stringify({ type: "user", uuid: "x1", message: { role: "user", content: "a task" } })}\n`,
+    );
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    expect(state.status).toBe("unavailable");
+    expect(io.timers).toHaveLength(0);
+  });
+
+  test("a first line still being written is no answer: the reference is read again", async () => {
+    io.candidates = [];
+    io.files.set("/t/s/subagents/agent-f1.jsonl", '{"type":"fork-context-ref","parentSess');
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    expect(state.status).toBe("pending");
+    expect(io.timers).toHaveLength(1);
   });
 
   test("a reference that never becomes readable settles as unavailable after the last re-read", async () => {
@@ -298,6 +321,45 @@ describe("fork registry — the base cut at the fork point", () => {
     io.persistFails = false;
     expect(await tick(io)).toBe(DESCRIPTOR_WRITE_RETRY_MS[0]);
     expect(io.persisted.map((b) => b.parentLastUuid)).toEqual(["r1"]);
+    expect(io.timers).toHaveLength(0);
+  });
+
+  test("a base whose descriptor is not written yet outlives the loop's release: a resolution then serves it", async () => {
+    io.persistFails = true;
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    await settleMicrotasks();
+    const detected = state.status === "ready" ? state.base : null;
+    expect(detected).not.toBeNull();
+    releaseFork("s|f1"); // the loop hands off while its descriptor waits for a re-write
+    // no descriptor on disk: the base the detection cut still answers
+    const files = { fs: createMemoryFs().adapter, dir: "/owl/s-f1" };
+    expect(await forkBaseFor("s|f1", files)).toBe(detected);
+    // once written, the descriptor defines the base again (nothing kept in memory)
+    io.persistFails = false;
+    await tick(io);
+    expect(io.persisted).toHaveLength(1);
+    releaseFork("s|f1");
+    expect(await forkBaseFor("s|f1", files)).toBeNull(); // this disk holds none
+  });
+
+  test("a resolution waiting on a PENDING base answers no base when the session ends — it never hangs", async () => {
+    io.candidates = [];
+    await detectFork("s|f1", "toolu_X", deps(io)); // PENDING: its reference re-reads are queued
+    expect(isForkPending("s|f1")).toBe(true);
+    const resolving = forkBaseFor("s|f1", { fs: createMemoryFs().adapter, dir: "/owl/s-f1" });
+    await settleMicrotasks();
+    _resetForks(); // session end
+    expect(await resolving).toBeNull();
+  });
+
+  test("a descriptor re-write the session's end overtakes writes nothing", async () => {
+    io.persistFails = true;
+    await detectFork("s|f1", "toolu_X", deps(io));
+    await settleMicrotasks();
+    _resetForks(); // session end
+    io.persistFails = false;
+    await tick(io);
+    expect(io.persisted).toHaveLength(0);
     expect(io.timers).toHaveLength(0);
   });
 

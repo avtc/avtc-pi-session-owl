@@ -73,11 +73,12 @@ const RECORD_SEPARATOR = "\u0000";
  * The imports of a segment's render groups. From the first group on, an
  * entry is taken when it starts at the current group, ends at the last block
  * of that group or a later one, and every record decodes and cites only
- * entries of the groups it covers — of several, the one reaching furthest
- * (of two reaching as far, one with records over an empty verdict, then the
- * newer: a later observation of a range repairs an earlier one). The plan
- * stops at the first group no such entry starts at: the frontier only moves
- * forward, so a match past an unobserved group is never taken.
+ * entries of the groups it covers — of several, one with records over an
+ * empty verdict (whatever their reach: an empty verdict may be a degraded
+ * pass), then the one reaching furthest, then the newer (a later observation
+ * of a range repairs an earlier one). The plan stops at the first group no
+ * such entry starts at: the frontier only moves forward, so a match past an
+ * unobserved group is never taken.
  */
 export function planImports(groups: readonly RenderGroup[], family: FamilyObservations): ImportPlan {
   const imports: PlannedImport[] = [];
@@ -105,16 +106,16 @@ function furthestImportAt(
   candidates: readonly FamilyObservation[],
   endOf: ReadonlyMap<string, number>,
 ): { planned: PlannedImport; end: number } | null {
-  let best: { planned: PlannedImport; end: number; ts: number } | null = null;
+  let best: (Ranked & { readonly planned: PlannedImport }) | null = null;
   for (const candidate of candidates) {
     const end = endOf.get(candidate.entry.coversUpToId);
     if (end === undefined || end < at) continue;
-    if (best !== null && (end < best.end || (end === best.end && !outranks(candidate, best)))) continue;
+    const ranked: Ranked = { end, ts: candidate.ts, hasRecords: candidate.entry.records.length > 0 };
+    if (best !== null && !outranks(ranked, best)) continue;
     const records = recordsWithin(candidate.entry, groups.slice(at, end + NEXT));
     if (records === null) continue;
     best = {
-      end,
-      ts: candidate.ts,
+      ...ranked,
       planned: {
         from: candidate.from,
         firstEntryId: candidate.entry.coversFromId,
@@ -126,12 +127,19 @@ function furthestImportAt(
   return best === null ? null : { planned: best.planned, end: best.end };
 }
 
-/** Whether an entry reaching as far as the best so far replaces it: records
- *  over an empty verdict, then the newer. */
-function outranks(candidate: FamilyObservation, best: { planned: PlannedImport; ts: number }): boolean {
-  const hasRecords = candidate.entry.records.length > 0;
-  const bestHasRecords = best.planned.records.length > 0;
-  if (hasRecords !== bestHasRecords) return hasRecords;
+/** A candidate's standing: whether it holds records, how far it reaches,
+ *  when it was persisted. */
+interface Ranked {
+  readonly hasRecords: boolean;
+  readonly end: number;
+  readonly ts: number;
+}
+
+/** Whether a candidate replaces the best so far: records over an empty
+ *  verdict, then the further reach, then the newer. */
+function outranks(candidate: Ranked, best: Ranked): boolean {
+  if (candidate.hasRecords !== best.hasRecords) return candidate.hasRecords;
+  if (candidate.end !== best.end) return candidate.end > best.end;
   return candidate.ts > best.ts;
 }
 

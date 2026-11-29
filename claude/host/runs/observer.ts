@@ -639,10 +639,12 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     persistChunk(core, store, range, records, entryById, localResolver);
     await unitFlush(); // a unit checkpoint (the drain gathers every 5)
     input.widget.invalidateRoots();
-    await letGoAfter(index); // a Builder pass never runs under a claim
+    await letGoAfter(index);
     // Mid-catch-up Builder: fold the accumulated `new` roots when the
-    // trigger says so; the stage re-asserts after a built fold.
-    if (input.maybeBuild !== undefined) {
+    // trigger says so; the stage re-asserts after a built fold. Never while
+    // a claim is held (a member waits on it): the stretch's last chunk lets
+    // go first, and the Builder runs then.
+    if (input.maybeBuild !== undefined && held === null) {
       const built = await input.maybeBuild();
       if (input.signal.aborted) return false;
       if (built) input.widget.startStage(WIDGET_STAGE, { batch: { done: batchOffset + done, total: batchTotal } });

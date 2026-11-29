@@ -187,6 +187,21 @@ export function resolveForkPoint(
 /** Parse a fork transcript's text: its FIRST line must be the engine's
  *  fork-context-ref (null for any other shape — a fresh subagent's
  *  transcript, a truncated write, an unreadable line). */
+/** Whether a loop's transcript starts with a whole line that is no fork
+ *  reference — then it never will (a fork's transcript opens with one); a
+ *  line still being written answers nothing. */
+export function opensWithoutForkRef(text: string): boolean {
+  const newline = text.indexOf("\n");
+  if (newline === -1) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(0, newline));
+  } catch {
+    return false;
+  }
+  return parsed !== null && typeof parsed === "object" && (parsed as { type?: unknown }).type !== "fork-context-ref";
+}
+
 export function parseForkContextRef(text: string): ForkContextRef | null {
   const newline = text.indexOf("\n");
   const first = (newline === -1 ? text : text.slice(0, newline)).trim();

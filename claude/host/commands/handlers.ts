@@ -107,6 +107,9 @@ export interface OwlCommandDeps {
     /** The repair-wide cumulative batch window (re-observe passes one so the
      *  widget carries a single done/total across all its ranges). */
     batchWindow?: { offset: number; total: number };
+    /** The entries the range is cut after (the repair reads them once for
+     *  all its ranges). */
+    splitAfter?: ReadonlySet<string>;
   }) => Promise<void>;
   /** The Builder stage run (the repair's mid-run folding + the reuse
    *  rebuild's cadence gate — pi's scope:null turn-boundary shape). */
@@ -402,10 +405,11 @@ export async function runOwlReobserve(_args: string, deps: OwlCommandDeps): Prom
   // One cumulative chunk window across the whole repair: each range's run
   // reports its chunks against the grand total (pre-computed with the exact
   // chunking the runs use), so the widget carries a single done/total progress
-  // instead of per-range batches that flash 1/1 on fragmented holes.
-  const chunkCounts = ranges.map((range) =>
-    planObserverChunkCount(range.entries, deps.getSettings(), deps.observerSplitAfter(range.entries)),
-  );
+  // instead of per-range batches that flash 1/1 on fragmented holes. The
+  // fork-point cuts are read once for all the ranges (a cut a covered stretch
+  // holds falls on a range's last entry, where its chunking ends anyway).
+  const splitAfter = deps.observerSplitAfter(ranges.flatMap((range) => range.entries));
+  const chunkCounts = ranges.map((range) => planObserverChunkCount(range.entries, deps.getSettings(), splitAfter));
   const repairTotal = chunkCounts.reduce((sum, count) => sum + count, 0);
   let offset = 0;
   const launch = (async () => {
@@ -423,6 +427,7 @@ export async function runOwlReobserve(_args: string, deps: OwlCommandDeps): Prom
           signal,
           maybeBuild,
           batchWindow: { offset, total: repairTotal },
+          splitAfter,
         });
         offset += chunkCounts[index] ?? 0;
         // the run's long awaits may have swapped the singleton — re-pin

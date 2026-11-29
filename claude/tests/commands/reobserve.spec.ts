@@ -192,6 +192,34 @@ describe("/owl-reobserve-0-obs-chunks — the repair run", () => {
     ]);
   });
 
+  test("a fork point inside a hole counts the chunk the cut adds to the repair's window", async () => {
+    const totalWith = async (splitAfter: ReadonlySet<string>, name: string): Promise<number | undefined> => {
+      const healed = await makeReobserveDeps(name);
+      // one hole between the first and the last entry, both covered
+      const customs = [cover(healed.rig, "e1", "e1", "oA"), cover(healed.rig, "e6", "e6", "oB")];
+      healed.deps.getBranch = () => mixedBranch(entries(6), customs);
+      const asked: string[][] = [];
+      healed.deps.observerSplitAfter = (range) => {
+        asked.push(range.map((entry) => entry.id));
+        return splitAfter;
+      };
+      await runOwlReobserve("", healed.deps);
+      await Promise.all(healed.launched);
+      // read once for the whole repair and handed to the run
+      expect(asked).toEqual([["e2", "e3", "e4", "e5"]]);
+      const run = (healed.runObserver.mock.calls[0]?.[0] ?? {}) as {
+        splitAfter?: unknown;
+        batchWindow?: { total: number };
+      };
+      expect(run.splitAfter).toBe(splitAfter);
+      return run.batchWindow?.total;
+    };
+    const whole = await totalWith(new Set(), "cmd-reobs-nocut");
+    const cut = await totalWith(new Set(["e3"]), "cmd-reobs-cut");
+    expect(whole).toBeDefined();
+    expect(cut).toBe((whole ?? 0) + 1);
+  });
+
   test("the per-range observer receives the hole's entries and a mid-repair maybeBuild gate", async () => {
     const { deps, runObserver, runBuilder, launched } = await makeReobserveDeps("cmd-reobs-args");
     await runOwlReobserve("", deps);

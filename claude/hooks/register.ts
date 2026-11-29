@@ -120,7 +120,7 @@ import { launchGoalExtract, registerGoalExtractLauncher } from "../host/start/go
 import { runLedgerHeal } from "../host/start/ledger-heal.js";
 import { corePendingEvaluator } from "../host/start/pending.js";
 import { detailsWarmPending, markDetailsWarmDone, markDetailsWarmPending } from "../host/start/readiness.js";
-import { followMovedTranscript } from "../host/transcript-location.js";
+import { followMovedTranscript, isMissingFileError } from "../host/transcript-location.js";
 
 /** The band's not-ready line: the store read and the details warm are still
  *  in flight — the owl draws its loading state instead of the store line. */
@@ -1523,24 +1523,26 @@ function ensureLiveChain($: any, sessionId: string): LiveChainProcessor {
     logLine: (line: string) => log.info(line),
   });
   let lastStatSize: number | null = null;
-  const statOf = async (path: string): Promise<number | null> => {
+  /** The transcript's size (null when unknown) and whether it is gone. */
+  const statOf = async (path: string): Promise<{ size: number | null; gone: boolean }> => {
     try {
       const st = (await bridge.currentServices().fsStat(path)) as { size?: unknown } | null;
-      return st !== null && typeof st.size === "number" ? st.size : null;
+      return { size: st !== null && typeof st.size === "number" ? st.size : null, gone: st === null };
     } catch (err) {
       log.warn(`live chain stat failed: ${errText(err)}`);
-      return null;
+      return { size: null, gone: isMissingFileError(err) };
     }
   };
   liveChain = new LiveChainProcessor({
     statSize: async () => {
       const path = state.getCurrentTranscriptPath();
       if (path === null) return null;
-      lastStatSize = await statOf(path);
-      if (lastStatSize !== null) return lastStatSize;
+      const now = await statOf(path);
+      lastStatSize = now.size;
+      if (!now.gone) return lastStatSize;
       // the session entered a worktree: its transcript moved with it
       const moved = await followMovedTranscript(sessionId, path);
-      if (moved !== null) lastStatSize = await statOf(moved);
+      if (moved !== null) lastStatSize = (await statOf(moved)).size;
       return lastStatSize;
     },
     readTail: (maxRows) => {
@@ -2784,7 +2786,8 @@ async function onSessionReceive(_$: any, e: AnyEvent, next: Next) {
 async function onClassicSubagentStop(_$: any, e: AnyEvent, next: Next) {
   const agentId = typeof e.agent_id === "string" ? e.agent_id : "";
   const sessionId = typeof e.session_id === "string" ? e.session_id : "";
-  if (agentId !== "" && sessionId !== "") {
+  // a machinery loop (a stage agent) never served a conversation: no handoff
+  if (agentId !== "" && sessionId !== "" && !bridge.isMachineryLoop(agentId)) {
     const key = `${sessionId}|${agentId}`;
     // from now on a load of the loop is transient (its last pins still
     // come); a loop whose turn already ended (its capture went) is back at

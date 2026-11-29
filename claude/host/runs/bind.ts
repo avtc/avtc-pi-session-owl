@@ -940,13 +940,13 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
           },
         });
       },
-      runObserver: async ({ unobserved, signal, maybeBuild, flushLedger, batchWindow }) => {
+      runObserver: async ({ unobserved, signal, maybeBuild, flushLedger, batchWindow, splitAfter }) => {
         await runObserver({
           core: await pinCore(),
           store: (await preparedCtx()).ctx,
           settings: settings(),
           unobserved,
-          splitAfter: observerSplitAfter(unobserved),
+          splitAfter: splitAfter ?? observerSplitAfter(unobserved),
           signal,
           widget,
           notify,

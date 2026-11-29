@@ -8,6 +8,7 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { log } from "../../core/src/log.js";
+import { getBinding } from "../../host/runs/bind.js";
 import * as hostState from "../../host/state.js";
 import { createHarness } from "../helpers/harness.js";
 
@@ -81,6 +82,20 @@ describe("a transcript moved into another projects directory", () => {
       timeout: 2000,
       interval: 5,
     });
+  });
+
+  test("a main-conversation load after the move reads the transcript where it went", async () => {
+    const from = "/cfg/projects/E--load/sess-ld.jsonl";
+    const to = "/cfg/projects/E--load--claude-worktrees-w/sess-ld.jsonl";
+    await harness.fsWrite(from, jsonl(fileRow("l1", null, "hello")));
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-ld", transcript_path: from });
+    await harness.fsWrite(to, jsonl(fileRow("l1", null, "hello")));
+    harness.fsRemove(from);
+    // a load of the main conversation (no turn boundary, no live-chain tick)
+    const binding = getBinding("sess-ld", "sess-ld", null);
+    binding.reprepareStore();
+    await binding.pinCore();
+    expect(hostState.getCurrentTranscriptPath()).toBe(to);
   });
 
   test("a transcript found nowhere keeps the path the session start supplied", async () => {

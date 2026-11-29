@@ -9,6 +9,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import { getCapture } from "../../host/capture/append-handler.js";
 import { isDeparted } from "../../host/core-instances.js";
+import { forgetSpawn, recordSpawn } from "../../host/engine-bridge.js";
 import { FORK_BASE_FILENAME, parseForkDescriptor } from "../../host/fork/base.js";
 import { familyClaimsFor } from "../../host/fork/claims.js";
 import { forkStateOf } from "../../host/fork/registry.js";
@@ -288,6 +289,23 @@ describe("fork wiring — the base's lifetime", () => {
       agentId: "fo",
     });
     expect(isDeparted(key)).toBe(false);
+  });
+
+  test("a stop of session-owl's own stage agent leaves no departed mark", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-y", transcript_path: "/t/sess-y.jsonl" });
+    recordSpawn("owl-stage-1", { stage: "observe" });
+    try {
+      await harness.dispatch("classic.SubagentStop", {
+        session_id: "sess-y",
+        agent_id: "owl-stage-1",
+        agent_transcript_path: "/t/sess-y/subagents/agent-owl-stage-1.jsonl",
+        agent_type: "session-owl:observe",
+        stop_hook_active: false,
+      });
+      expect(isDeparted("sess-y|owl-stage-1")).toBe(false);
+    } finally {
+      forgetSpawn("owl-stage-1");
+    }
   });
 
   test("a session's family claims go with the session", async () => {

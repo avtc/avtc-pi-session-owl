@@ -162,14 +162,19 @@ function joinRecords(
 
 /** Assemble a frozen base from the parent's state at the fork moment. */
 export function forkBaseFrom(inputs: ForkBaseInputs): ForkBase {
-  const own = highWaterOf(inputs.ownRecords, inputs.live);
+  // A fold read after the fork moment may hold a writer the parent opened
+  // since (its storage re-created): no record another producer than the live
+  // one wrote after the cut was the parent's state at the fork.
+  const { live, createdAt } = inputs;
+  const atFork = inputs.ownRecords.filter((r) => r.producerId === live?.producerId || r.ts <= createdAt);
+  const own = highWaterOf(atFork, live);
   const inherited = inputs.parentBase;
   const hw: Record<string, number> = { ...(inherited?.hw ?? {}) };
   for (const [producer, seq] of Object.entries(own)) {
     const prior = hw[producer];
     hw[producer] = prior === undefined ? seq : Math.max(prior, seq);
   }
-  const { records, inheritedDirs } = joinRecords(inherited, inputs.ownRecords, hw);
+  const { records, inheritedDirs } = joinRecords(inherited, atFork, hw);
   return Object.freeze({
     parentKey: inputs.point.parentKey,
     parentSessionId: inputs.parentSessionId,

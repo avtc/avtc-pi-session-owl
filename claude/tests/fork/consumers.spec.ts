@@ -13,6 +13,7 @@ import { O_INITIAL_PROMPT } from "../../core/src/types.js";
 import { OWL_RECALL_FULL_NAME } from "../../host/recall/spec.js";
 import { getStageRun } from "../../host/stage/runs.js";
 import * as hostState from "../../host/state.js";
+import { peekSessionStorage } from "../../host/storage/session-storage.js";
 import { createHarness } from "../helpers/harness.js";
 
 const harness = createHarness();
@@ -155,6 +156,46 @@ describe("a fork's compaction", () => {
     expect(observed.join("\n")).not.toContain("Your directive");
     await settle();
     expect(await filesUnder(mainDir)).toEqual(mainBefore);
+  });
+
+  test("imports what main observed of the shared stretch since the fork instead of observing it again", async () => {
+    const { forkDir } = await forkFamily("sess-k6", "fj");
+    // main observes the stretch it shares with the fork after the fork point
+    // (the Observer's gap starts past the captured initial prompt)
+    const main = peekSessionStorage("sess-k6");
+    if (main === undefined) throw new Error("main storage resident");
+    main.ledger.append(
+      "observation",
+      {
+        coversFromId: "r0",
+        coversUpToId: "r0",
+        records: [
+          {
+            id: "o1",
+            summary: "main saw the scaffold",
+            importance: "med",
+            sourceEntryIds: ["r0"],
+            timestamp: "2026-11-29T00:00:00.000Z",
+            parentNode: "n1",
+          },
+        ],
+        tokenCount: 1,
+      },
+      "a2",
+    );
+    const spawnsBefore = harness.spawned.calls.length;
+    await harness.dispatch("session.compact", { trigger: "auto", agentId: "fj", messages: FORK_MESSAGES });
+    await settle();
+    const observed = harness.spawned.calls
+      .slice(spawnsBefore)
+      .filter((c) => String(c.subagentType).includes(":observe"))
+      .map((c) => String(c.prompt));
+    expect(observed.join("\n")).not.toContain("the demo scaffold is ready"); // imported, not observed
+    const imported = (await ledgerRecordsUnder(forkDir)).filter(
+      (r) => r.kind === "observation" && JSON.stringify(r.payload).includes("main saw the scaffold"),
+    );
+    expect(imported).toHaveLength(1);
+    expect(imported[0]?.payload).toMatchObject({ coversFromId: "r0", coversUpToId: "r0" });
   });
 
   test("the snapshot and the summary record land in the fork's directory only", async () => {

@@ -12,7 +12,7 @@ import { buildChunks } from "../../core/src/format/chunk.js";
 import { clearDetailsCache } from "../../core/src/format/details.js";
 import { resetForNewSession } from "../../core/src/store/graph-store.js";
 import { _resetCoreInstances } from "../../host/core-instances.js";
-import { familyClaimsFor } from "../../host/fork/claims.js";
+import { type FamilyClaims, familyClaimsFor } from "../../host/fork/claims.js";
 import type { FamilyObservation, FamilyObservations } from "../../host/fork/reuse.js";
 import { planObserverChunkCount, runObserver } from "../../host/runs/observer.js";
 import { NO_OP_WIDGET, type StageWidget } from "../../host/runs/seams.js";
@@ -1201,7 +1201,6 @@ describe("runObserver — claims over a shared stretch", () => {
     }
     return byFirst;
   };
-  const ticks = () => new Promise((resolve) => setTimeout(resolve, 20));
   function opener() {
     const box = { open: () => {} };
     const opened = new Promise<void>((resolve) => {
@@ -1218,6 +1217,27 @@ describe("runObserver — claims over a shared stretch", () => {
       await gate;
       return id === null ? {} : recordsIds([id])(input, agentId);
     };
+
+  /** Resolvers of `waitingOf` per member key: called when that member finds a
+   *  stretch claimed elsewhere — the moment it starts waiting. */
+  const waiting = new Map<string, () => void>();
+  /** Resolves once the member `key` waits on another member's claim. */
+  const waitingOf = (key: string): Promise<void> =>
+    new Promise<void>((resolve) => {
+      waiting.set(key, resolve);
+    });
+  /** The member's claims, watched for its waits. */
+  function claimsFor(sessionId: string, key: string): FamilyClaims {
+    const inner = familyClaimsFor(sessionId, key);
+    return {
+      ...inner,
+      heldElsewhere(ids) {
+        const holder = inner.heldElsewhere(ids);
+        if (holder !== null) waiting.get(key)?.();
+        return holder;
+      },
+    };
+  }
 
   function observeAs(
     rig: Rig,
@@ -1238,7 +1258,7 @@ describe("runObserver — claims over a shared stretch", () => {
       unobserved,
       splitAfter,
       familyObservations: family,
-      familyClaims: familyClaimsFor(sessionId, key),
+      familyClaims: claimsFor(sessionId, key),
       signal,
       widget,
       runStageFn: fx.runner,
@@ -1273,6 +1293,7 @@ describe("runObserver — claims over a shared stretch", () => {
     const live = new AbortController().signal;
     const mainRun = observeAs(main, "main", sessionId, gapWith("m3"), SHARED, mainFx, familyOf(fork, "fork"), live);
     await inCall.opened;
+    const forkWaits = waitingOf("fork");
     const forkRun = observeAs(
       fork,
       "fork",
@@ -1285,7 +1306,7 @@ describe("runObserver — claims over a shared stretch", () => {
     ).then(() => {
       forkDone.open();
     });
-    await ticks();
+    await forkWaits;
     expect(forkFx.calls).toHaveLength(0); // the fork waits: its shared chunk is not sent
     gate.open();
     await Promise.all([mainRun, forkRun]);
@@ -1322,6 +1343,7 @@ describe("runObserver — claims over a shared stretch", () => {
       mainCtl.signal,
     );
     await inCall.opened;
+    const forkWaits = waitingOf("fork");
     const forkRun = observeAs(
       fork,
       "fork",
@@ -1332,7 +1354,7 @@ describe("runObserver — claims over a shared stretch", () => {
       familyOf(main, "main"),
       new AbortController().signal,
     );
-    await ticks();
+    await forkWaits;
     expect(forkFx.calls).toHaveLength(0);
     mainCtl.abort();
     gate.open();
@@ -1358,6 +1380,7 @@ describe("runObserver — claims over a shared stretch", () => {
     const live = new AbortController().signal;
     const mainRun = observeAs(main, "main", sessionId, gapWith("m3"), SHARED, mainFx, familyOf(fork, "fork"), live);
     await inCall.opened;
+    const forkWaits = waitingOf("fork");
     const forkRun = observeAs(
       fork,
       "fork",
@@ -1368,7 +1391,7 @@ describe("runObserver — claims over a shared stretch", () => {
       familyOf(main, "main"),
       forkCtl.signal,
     );
-    await ticks();
+    await forkWaits; // the fork waits on main's claim — then it is aborted
     forkCtl.abort();
     await forkRun; // settles while main still holds its claim
     expect(forkFx.calls).toHaveLength(0);
@@ -1481,6 +1504,7 @@ describe("runObserver — claims over a shared stretch", () => {
     const live = new AbortController().signal;
     const mainRun = observeAs(main, "main", sessionId, gapWith("m3"), SHARED, mainFx, familyOf(fork, "fork"), live);
     await inCall.opened;
+    const forkWaits = waitingOf("fork");
     const forkRun = observeAs(
       fork,
       "fork",
@@ -1493,7 +1517,7 @@ describe("runObserver — claims over a shared stretch", () => {
       FINE,
       widget,
     );
-    await ticks();
+    await forkWaits;
     gate.open();
     await Promise.all([mainRun, forkRun]);
     expect(forkFx.calls).toHaveLength(1);
@@ -1541,8 +1565,9 @@ describe("runObserver — claims over a shared stretch", () => {
         () => true,
       );
       await inCall.opened;
+      const forkWaits = waitingOf("fork");
       const forkRun = observeAs(fork, "fork", sessionId, gapWith("f3"), SHARED, forkFx, familyOf(main, "main"), live);
-      await ticks();
+      await forkWaits;
       expect(forkFx.calls).toHaveLength(0);
       gate.open();
       expect(await mainFailed).toBe(true);
@@ -1577,6 +1602,7 @@ describe("runObserver — claims over a shared stretch", () => {
     );
     await inCall.opened;
     let enabled = true;
+    const forkWaits = waitingOf("fork");
     const forkRun = runObserver({
       core: fork.core,
       store: fork.store,
@@ -1584,13 +1610,13 @@ describe("runObserver — claims over a shared stretch", () => {
       unobserved: gapWith("f3"),
       splitAfter: SHARED,
       familyObservations: familyOf(main, "main"),
-      familyClaims: familyClaimsFor(sessionId, "fork"),
+      familyClaims: claimsFor(sessionId, "fork"),
       isEnabled: () => enabled,
       signal: new AbortController().signal,
       widget: NO_OP_WIDGET,
       runStageFn: forkFx.runner,
     });
-    await ticks();
+    await forkWaits;
     enabled = false; // switched off while the fork waits
     mainCtl.abort(); // the claimant leaves the stretch unobserved
     gate.open();
@@ -1632,6 +1658,102 @@ describe("runObserver — claims over a shared stretch", () => {
     // … and no Builder pass runs under the claim
     expect(builds).toEqual([null, null]);
     expect(holderOfShared()).toBeNull();
+  });
+
+  test("a claimant stopped after part of a stretch: the waiter imports that part and observes only the rest", async () => {
+    const sessionId = "claims-partial";
+    const FINE = { ...SETTINGS, observerThresholdTokens: 1 }; // one chunk per entry
+    const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
+    const firstIn = opener();
+    const firstGate = opener();
+    const secondIn = opener();
+    const secondGate = opener();
+    const mainCtl = new AbortController();
+    const mainFx = makeRunner(
+      [gated(firstIn, firstGate.opened, "t1"), gated(secondIn, secondGate.opened, null)],
+      true,
+      "main",
+    );
+    const forkFx = makeRunner([recordsIds(["t2"]), recordsIds(["f3"])], true, "fork");
+    const mainRun = observeAs(
+      main,
+      "main",
+      sessionId,
+      gapWith("m3"),
+      SHARED,
+      mainFx,
+      familyOf(fork, "fork"),
+      mainCtl.signal,
+      FINE,
+    );
+    await firstIn.opened;
+    const forkWaits = waitingOf("fork");
+    const forkRun = observeAs(
+      fork,
+      "fork",
+      sessionId,
+      gapWith("f3"),
+      SHARED,
+      forkFx,
+      familyOf(main, "main"),
+      new AbortController().signal,
+      FINE,
+    );
+    await forkWaits; // nothing of the stretch is persisted yet
+    firstGate.open(); // main persists t1 …
+    await secondIn.opened;
+    mainCtl.abort(); // … and stops inside t2
+    secondGate.open();
+    await Promise.all([mainRun, forkRun]);
+    expect(rangesOf(main)).toEqual([["t1", "t1"]]);
+    expect(forkFx.calls).toHaveLength(2); // t2 and its own entry — t1 is main's
+    expect(rangesOf(fork)).toEqual([
+      ["t1", "t1"],
+      ["t2", "t2"],
+      ["f3", "f3"],
+    ]);
+    expect(coverageOf(fork).map((c) => c.records.map((r) => r.summary))).toEqual([
+      ["obs of t1"],
+      ["obs of t2"],
+      ["obs of f3"],
+    ]);
+  });
+
+  test("a stretch of several chunks stays claimed through all of them; no Builder pass runs before it is let go", async () => {
+    const sessionId = "claims-multi";
+    const FINE = { ...SETTINGS, observerThresholdTokens: 1 }; // one chunk per entry
+    const rig = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const probe = familyClaimsFor(sessionId, "probe");
+    const holderOfShared = () => probe.heldElsewhere(["t1", "t2"])?.key ?? null;
+    const heldInCalls: Array<string | null> = [];
+    const builds: Array<string | null> = [];
+    const recordAs =
+      (id: string): Behavior =>
+      async (input, agentId) => {
+        heldInCalls.push(holderOfShared());
+        return recordsIds([id])(input, agentId);
+      };
+    const fx = makeRunner([recordAs("t1"), recordAs("t2"), recordAs("m3")], true, "main");
+    await runObserver({
+      core: rig.core,
+      store: rig.store,
+      settings: FINE,
+      unobserved: gapWith("m3"),
+      splitAfter: SHARED,
+      familyObservations: async () => new Map(),
+      familyClaims: familyClaimsFor(sessionId, "main"),
+      maybeBuild: async () => {
+        builds.push(holderOfShared());
+        return false;
+      },
+      signal: new AbortController().signal,
+      widget: NO_OP_WIDGET,
+      runStageFn: fx.runner,
+    });
+    expect(heldInCalls).toEqual(["main", "main", null]); // both shared chunks under the claim
+    expect(builds.every((holder) => holder === null)).toBe(true);
+    expect(builds.length).toBeGreaterThan(0);
   });
 
   test("a conversation's own stretch never claims and never waits", async () => {

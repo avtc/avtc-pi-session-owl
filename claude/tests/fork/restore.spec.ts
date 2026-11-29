@@ -579,8 +579,8 @@ describe("fork restore — through the register handlers", () => {
   });
 
   test("while a fork's base is PENDING its boundaries capture nothing; once it settles they run", async () => {
-    await harness.dispatch("classic.SessionStart", { session_id: "sess-r7", transcript_path: "/t/sess-r7.jsonl" });
-    const key = hostState.conversationKey("sess-r7", "fq");
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-r21", transcript_path: "/t/sess-r21.jsonl" });
+    const key = hostState.conversationKey("sess-r21", "fq");
     // a detection neither source answers, whose re-reads never come
     void detectFork(key, "toolu_unknown", {
       candidates: () => [],
@@ -598,7 +598,7 @@ describe("fork restore — through the register handlers", () => {
     });
     await harness.dispatch("turn.step", { turnId: "t-fq", index: 0, agentId: "fq", model: "m" });
     await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fq" });
-    const forkDir = hostState.sessionDirPath(configDir(), "sess-r7", "fq");
+    const forkDir = hostState.sessionDirPath(configDir(), "sess-r21", "fq");
     expect(await dirText(forkDir)).not.toContain(O_INITIAL_PROMPT);
     // the base settles (here: none — the fork serves its own state)
     releaseFork(key);

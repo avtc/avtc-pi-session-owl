@@ -112,6 +112,16 @@ describe("fork reuse — the plan of a shared segment", () => {
     expect(ranges(planImports(groups, familyOf(newer, older)))).toEqual(["fork:u1..u1/2"]);
   });
 
+  test("an entry with records beats an empty verdict even when the verdict reaches further", () => {
+    const groups = [group("u1"), group("u2"), group("u3")];
+    const wideEmpty = observation("fork", "u1", "u2", [], 9);
+    const withRecords = observation("main", "u1", "u1", [record("o1", ["u1"])], 1);
+    expect(ranges(planImports(groups, familyOf(wideEmpty, withRecords)))).toEqual(["main:u1..u1/1"]);
+    // with no entry holding records there, the empty verdict reaching furthest is taken
+    const narrowEmpty = observation("main", "u1", "u1", [], 1);
+    expect(ranges(planImports(groups, familyOf(narrowEmpty, wideEmpty)))).toEqual(["fork:u1..u2/0"]);
+  });
+
   test("an empty verdict imports with no records; no family imports nothing", () => {
     const groups = [group("u1"), group("u2")];
     expect(ranges(planImports(groups, familyOf(observation("main", "u1", "u1", []))))).toEqual(["main:u1..u1/0"]);

@@ -403,14 +403,17 @@ describe("ledger — over-cap batches signal the heal seam", () => {
     await mem2.adapter.writeText(`${dir}/ledger-oc1000001.jsonl`, `${good}\n`);
     await mem2.adapter.writeText(`${dir}/ledger-overcap0002.jsonl`, `${good}\n`);
     const inner = mem2.adapter.readText.bind(mem2.adapter);
+    let cappedReads = 0;
     const capped = {
       ...mem2.adapter,
-      readText: (path: string) =>
-        /overcap0002/.test(path)
-          ? Promise.reject(new Error("session-owl: $.fs.read file exceeds the 4194304 byte limit"))
-          : inner(path),
+      readText: (path: string) => {
+        if (!/overcap0002/.test(path)) return inner(path);
+        cappedReads += 1;
+        return Promise.reject(new Error("session-owl: $.fs.read file exceeds the 4194304 byte limit"));
+      },
     };
     const fold = await foldLedger(capped as typeof mem2.adapter, dir, { stopOnRestatement: true });
+    expect(cappedReads).toBe(1); // a refusal for size is final: never read again
     expect(fold.overCapFiles).toBe(1);
     expect(fold.unreadableFiles).toEqual(["ledger-overcap0002.jsonl"]);
     expect(fold.stoppedEarly).toBe(true);

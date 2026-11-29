@@ -138,6 +138,22 @@ describe("forkBaseFrom — the parent's state at the fork moment", () => {
     expect(base.records.map((r) => `${r.producerId}:${r.seq}`)).toEqual(["p-old:1", "p-main:1", "p-main:2"]);
   });
 
+  test("a record another producer wrote after the fork moment is no part of the base (a parent re-created meanwhile)", () => {
+    const late = { ...rec("p-new", 1), ts: 9 }; // the parent's next writer, after the cut at 5
+    const base = forkBaseFrom({
+      point: point("r1"),
+      parentSessionId: "s",
+      parentDir: "/owl/s",
+      rows: [],
+      ownRecords: [rec("p-old", 1), late, rec("p-main", 1)],
+      live: { producerId: "p-main", lastSeq: 1 },
+      parentBase: null,
+      createdAt: 5,
+    });
+    expect(base.records.map((r) => `${r.producerId}:${r.seq}`)).toEqual(["p-old:1", "p-main:1"]);
+    expect(base.hw).toEqual({ "p-old": 1, "p-main": 1 });
+  });
+
   test("a fork of a fork inherits its parent's base (records, cut, and their parts directory)", () => {
     const parentBase = forkBaseFrom({
       point: point("r1"),

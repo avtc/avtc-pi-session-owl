@@ -34,6 +34,7 @@ import {
   forkSpawnOf,
   forkTranscriptPath,
   isConversationRow,
+  opensWithoutForkRef,
   type ParentCandidate,
   parseForkContextRef,
   resolveForkPoint,
@@ -101,6 +102,10 @@ const forks = new Map<string, ForkState>();
 const gates = new Map<string, Promise<void>>();
 /** Loops whose directory holds no descriptor (no fork) — until their handoff. */
 const notForks = new Set<string>();
+/** Ready bases whose descriptor is not written yet (a failed write waits for
+ *  its re-write): a resolution after the loop's release serves them — the
+ *  directory does not define them yet. Until the session ends. */
+const unwritten = new Map<string, ForkBase>();
 /** The parent rows a PENDING fork's mirror took in ahead of its first row:
  *  they go again when the base turns out unavailable. */
 const adoptedAhead = new Map<string, { mirror: MirrorWriter; uuids: readonly string[] }>();
@@ -195,13 +200,33 @@ export function forkGate(key: string): Promise<void> | undefined {
   return gates.get(key);
 }
 
-async function readRef(deps: ForkDetectDeps): Promise<ForkContextRef | null> {
+/** The loop's transcript opens with a line that is no fork reference. */
+const NO_REF = Symbol("no-ref");
+
+async function readRef(deps: ForkDetectDeps): Promise<ForkContextRef | null | typeof NO_REF> {
   if (deps.transcriptPath === null) return null;
+  let text: string;
   try {
-    return parseForkContextRef(await deps.readText(deps.transcriptPath));
+    text = await deps.readText(deps.transcriptPath);
   } catch {
     return null; // not written yet, or moved — the parent rows answer alone
   }
+  return parseForkContextRef(text) ?? (opensWithoutForkRef(text) ? NO_REF : null);
+}
+
+/** A reference the parent candidates can check (none for NO_REF). */
+function refOf(read: ForkContextRef | null | typeof NO_REF): ForkContextRef | null {
+  return read === NO_REF ? null : read;
+}
+
+/** Why a detection neither source answered ends now: a transcript opening
+ *  without a fork reference never gets one (a loop's own later spawn of a
+ *  fork, taken for its first row), a reference to a row no resident
+ *  conversation holds stays unknown. Null while the reference may come. */
+function settledWithoutPoint(read: ForkContextRef | null | typeof NO_REF): string | null {
+  if (read === NO_REF) return "the loop's transcript opens with no fork reference";
+  if (read !== null) return `the parent row ${read.parentLastUuid} is not resident`;
+  return null;
 }
 
 function describe(point: ForkPoint): string {
@@ -225,6 +250,7 @@ function ready(key: string, toolUseId: string, point: ForkPoint, base: ForkBase,
   adoptedAhead.delete(key);
   setState(key, next);
   log.info(`fork: base ready key=${key} rows=${base.rows.length} records=${base.records.length}`);
+  unwritten.set(key, base);
   persistDescriptor(key, base, deps, sessionEnds, FIRST_RETRY);
   return next;
 }
@@ -233,7 +259,11 @@ function ready(key: string, toolUseId: string, point: ForkPoint, base: ForkBase,
  *  timer lane (a handoff meanwhile changes nothing — a resumed loop needs
  *  it), until the session ends or the re-writes run out. */
 function persistDescriptor(key: string, base: ForkBase, deps: ForkDetectDeps, session: number, attempt: number): void {
-  void deps.persist(base).catch((err: unknown) => {
+  if (sessionEnds !== session) return;
+  const written = (): void => {
+    if (unwritten.get(key) === base) unwritten.delete(key);
+  };
+  void deps.persist(base).then(written, (err: unknown) => {
     const delay = DESCRIPTOR_WRITE_RETRY_MS[attempt];
     if (delay === undefined || sessionEnds !== session) {
       log.warn(`fork: base descriptor write failed key=${key}: ${errDetail(err)}`);
@@ -284,11 +314,12 @@ function retryPending(key: string, toolUseId: string, pending: ForkState, deps: 
   deps.after(delay, () => {
     void (async () => {
       if (forks.get(key) !== pending) return; // released, re-detected or settled meanwhile
-      const ref = await readRef(deps);
+      const read = await readRef(deps);
       if (forks.get(key) !== pending) return;
-      const point = resolveForkPoint(deps.candidates(), toolUseId, ref);
+      const point = resolveForkPoint(deps.candidates(), toolUseId, refOf(read));
+      const ended = point === null ? settledWithoutPoint(read) : null;
       if (point !== null) settle(key, toolUseId, point, deps);
-      else if (ref !== null) unavailable(key, toolUseId, `the parent row ${ref.parentLastUuid} is not resident`);
+      else if (ended !== null) unavailable(key, toolUseId, ended);
       else retryPending(key, toolUseId, pending, deps, attempt + 1);
     })().catch((err: unknown) => {
       if (forks.get(key) === pending) unavailable(key, toolUseId, `the detection failed: ${errDetail(err)}`);
@@ -355,11 +386,12 @@ export function detectFork(key: string, toolUseId: string, deps: ForkDetectDeps)
         if (forks.get(key) !== pending) return forks.get(key) ?? pending;
         return await restoreKnown(key, pending, deps.files, deps.after);
       }
-      const ref = await readRef(deps);
+      const read = await readRef(deps);
       if (forks.get(key) !== pending) return forks.get(key) ?? pending; // released meanwhile
-      const point = resolveForkPoint(deps.candidates(), toolUseId, ref);
+      const point = resolveForkPoint(deps.candidates(), toolUseId, refOf(read));
       if (point !== null) return settle(key, toolUseId, point, deps);
-      if (ref !== null) return unavailable(key, toolUseId, `the parent row ${ref.parentLastUuid} is not resident`);
+      const ended = settledWithoutPoint(read);
+      if (ended !== null) return unavailable(key, toolUseId, ended);
       log.info(`fork: base pending key=${key} toolUseId=${toolUseId} — waiting for the fork transcript's reference`);
       retryPending(key, toolUseId, pending, deps, FIRST_RETRY);
       return pending;
@@ -446,9 +478,14 @@ function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): Base
   if (rows === null) return { kind: "none", reason: `the parent does not serve the row ${point.parentLastUuid}` };
   const configDir = getCachedConfigDir();
   if (configDir === null) return { kind: "none", reason: "the config dir is not resolved" };
+  // a read the session's end overtakes answers nothing (and resolves no
+  // ancestor of an ended session again)
+  const session = sessionEnds;
   const read = async (): Promise<ForkBase | null> => {
+    if (sessionEnds !== session) return null;
     if (point.parentAgentId !== null) {
       const parentBase = parentUnknown ? await forkBaseFor(point.parentKey, storage) : knownBase;
+      if (sessionEnds !== session) return null;
       const served = await servedFromDirectory(
         { parentSessionId: sessionId, parentAgentId: point.parentAgentId, parentLastUuid: point.parentLastUuid },
         configDir,
@@ -556,6 +593,20 @@ function pointOfDescriptor(descriptor: ForkDescriptor): ForkPoint {
  *  meanwhile), a loop without one is remembered as no fork. A release
  *  meanwhile installs nothing; a failed read drops the PENDING entry. */
 async function restore(key: string, files: ForkStoreFiles, epoch: Epoch): Promise<Restore> {
+  const kept = unwritten.get(key);
+  if (kept !== undefined) {
+    // the descriptor is still to be written: the base the detection cut
+    const point: ForkPoint = {
+      parentKey: kept.parentKey,
+      parentAgentId: kept.parentAgentId,
+      parentLastUuid: kept.parentLastUuid,
+      basis: "descriptor",
+      derivedUuid: null,
+      refUuid: null,
+    };
+    setState(key, { status: "ready", toolUseId: null, point, base: kept });
+    return kept;
+  }
   const descriptor = await readForkDescriptor(files.fs, files.dir);
   const overtaken = overtakenSince(key, epoch);
   if (overtaken !== undefined) return overtaken;
@@ -816,6 +867,7 @@ export function releaseAllForks(): void {
   notForks.clear();
   restores.clear();
   adoptedAhead.clear();
+  unwritten.clear();
   for (const key of [...waiters.keys()]) wake(key);
 }
 

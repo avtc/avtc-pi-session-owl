@@ -178,10 +178,19 @@ const pluginLog = files3
   .filter((p) => /avtc-pi-session-owl[\\/]\d+\.log$/.test(p))
   .map((p) => readFileSync(p, "utf8"))
   .join("\n");
-const baseReady = /fork: base ready key=\S+\|\S+/.test(pluginLog);
-const descriptor = files3.some((p) => /session-owl[\\/]sessions[\\/][^\\/]+-[^\\/]+[\\/]fork-base\.json$/.test(p));
+// the session and the fork, by their transcripts' file names
+const forkTranscript = files3.find((p) => /[\\/]subagents[\\/]agent-[^\\/]+\.jsonl$/.test(p));
+const mainTranscript = files3.find((p) => /[\\/]projects[\\/][^\\/]+[\\/][^\\/]+\.jsonl$/.test(p));
+const agentId = forkTranscript?.match(/agent-([^\\/]+)\.jsonl$/)?.[1] ?? "<none>";
+const sessionId = mainTranscript?.match(/([^\\/]+)\.jsonl$/)?.[1] ?? "<none>";
+const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// the fork's base holds the parent's rows; its descriptor sits in the fork's
+// own directory; its recall is served for the fork's key
+const baseReady = new RegExp(`fork: base ready key=${escaped(`${sessionId}|${agentId}`)} rows=[1-9]`).test(pluginLog);
+const descriptor = files3.some((p) => p.endsWith(join("sessions", `${sessionId}-${agentId}`, "fork-base.json")));
+const recallRouted = pluginLog.includes(`owl_recall agent=${agentId}`);
 let forkRecall = null;
-for (const p of files3.filter((f) => /[\\/]subagents[\\/][^\\/]+\.jsonl$/.test(f))) {
+for (const p of forkTranscript === undefined ? [] : [forkTranscript]) {
   for (const line of readFileSync(p, "utf8").split("\n")) {
     if (!line.includes(TU_FORK_RECALL)) continue;
     try {
@@ -194,7 +203,7 @@ for (const p of files3.filter((f) => /[\\/]subagents[\\/][^\\/]+\.jsonl$/.test(f
   }
 }
 const recalled = forkRecall !== null && forkRecall.is_error !== true && JSON.stringify(forkRecall).includes(MARK);
-const ok3 = r3.status === 0 && baseReady && descriptor && recalled;
+const ok3 = r3.status === 0 && baseReady && descriptor && recallRouted && recalled;
 const ms3 = Date.now() - t2;
 
 const ok = ok1 && ok2 && ok3;
@@ -206,7 +215,7 @@ console.log(
 );
 if (!ok2 && servedRow === null) console.log("[live-smoke] serve: no tool_result row found for the forced call");
 console.log(
-  `[live-smoke] fork: ${ok3 ? "ok" : "FAIL"} (exit=${r3.status}, baseReady=${baseReady}, descriptor=${descriptor}, recalled=${recalled}, ${ms3}ms)`,
+  `[live-smoke] fork: ${ok3 ? "ok" : "FAIL"} (exit=${r3.status}, baseReady=${baseReady}, descriptor=${descriptor}, routed=${recallRouted}, recalled=${recalled}, ${ms3}ms)`,
 );
 if (!ok1 || !ok2 || !ok3) {
   console.log(

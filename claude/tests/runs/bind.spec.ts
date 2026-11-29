@@ -10,7 +10,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 // view + live settings + the widget bridge + the real stage runs. Every
 // external surface rides the bridge capsules (armed per test); state is
 // reset per file (the suite convention).
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { DEFAULT_CONFIG } from "../../core/src/config/schema.js";
 import { captureAppend, releaseCapture } from "../../host/capture/append-handler.js";
 import { evictResidentConversation } from "../../host/core-instances.js";
@@ -18,6 +18,7 @@ import * as bridge from "../../host/engine-bridge.js";
 import { _resetForks, detectFork } from "../../host/fork/registry.js";
 import { checkpointService } from "../../host/rewind/checkpoint-service.js";
 import { _resetBindings, getBinding, raceLoadBudget, releaseBinding, StoreLoadingError } from "../../host/runs/bind.js";
+import { goalExtractSettled } from "../../host/runs/goal-extract.js";
 import {
   _resetSettingsConsumerForTest,
   getInstalledSettingsHandle,
@@ -330,12 +331,15 @@ describe("conversation binding — the runtime assembly", () => {
     );
     const binding = getBinding(key, "sess-h", "agent-h");
     expect(await binding.captureInitialPromptForTurn()).toBe("the loop's own task");
-    await new Promise((resolve) => setTimeout(resolve, 30)); // the fire-and-forget goal extraction
-    const extractions = modelCalls.length;
+    // the fire-and-forget goal extraction ran: one model call
+    await vi.waitFor(() => expect(modelCalls).toHaveLength(1), { timeout: 2000, interval: 5 });
+    await goalExtractSettled();
     evictResidentConversation(key);
+    // nothing is captured again, so no extraction is launched
     expect(await binding.captureInitialPromptForTurn()).toBeNull();
     await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(modelCalls.length).toBe(extractions);
+    await goalExtractSettled();
+    expect(modelCalls).toHaveLength(1);
   });
 
   test("an over-cap session transcript arms the bootstrap ladder for the main loop only — an agent loop's load never does", async () => {
@@ -676,7 +680,9 @@ describe("bind — every Observer run cuts its gap at the session's fork points"
         }
       }
       const body = end === -1 ? "" : text.slice(open, end + 1);
-      if (!body.includes("splitAfter: observerSplitAfter(")) suspects.push(`runObserver at offset ${String(m.index)}`);
+      if (!/splitAfter: (splitAfter \?\? )?observerSplitAfter\(/.test(body)) {
+        suspects.push(`runObserver at offset ${String(m.index)}`);
+      }
       importing.push([/\bfamilyObservations\b/.test(body), /\bfamilyClaims\b/.test(body)]);
     }
     // the trigger, compaction and command runs (the re-observe repair counts
