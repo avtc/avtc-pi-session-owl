@@ -135,6 +135,11 @@ let store: GraphStore | null = null;
  *  A miss costs the ordinary cold load, never more than today's swap. */
 const residentStores = new Map<string, GraphStore>();
 
+/** The ACTIVE key's state was evicted: until the next activation, a store
+ *  created on demand serves late readers of that conversation transiently —
+ *  it never becomes the key's resident state (its next arrival cold-loads). */
+let ambientEvicted = false;
+
 /** Insert/refresh a resident state (recency bookkeeping only — eviction is
  *  event-driven, never size-driven). */
 function noteResident(key: string, state: GraphStore): void {
@@ -147,6 +152,7 @@ function noteResident(key: string, state: GraphStore): void {
  *  lets the next `getGraphStore()` lazily create the key's fresh state. */
 export function activateConversation(key: string): { resident: boolean } {
   setActiveConversationKey(key);
+  ambientEvicted = false;
   const hit = residentStores.get(key);
   if (hit !== undefined) {
     noteResident(key, hit); // recency bookkeeping (no size cap)
@@ -163,7 +169,10 @@ export function activateConversation(key: string): { resident: boolean } {
 export function evictConversation(key: string): void {
   residentStores.delete(key);
   dropDetailsBucket(key);
-  if (ambientConversationKey() === key) store = null;
+  if (ambientConversationKey() === key) {
+    store = null;
+    ambientEvicted = true;
+  }
 }
 
 /** Drop EVERY resident state and return to the default key (process reset /
@@ -171,6 +180,7 @@ export function evictConversation(key: string): void {
 export function resetConversationStates(): void {
   residentStores.clear();
   store = null;
+  ambientEvicted = false;
   setActiveConversationKey(DEFAULT_CONVERSATION_KEY);
   clearAllDetailsCaches();
 }
@@ -192,7 +202,7 @@ export function getGraphStore(): GraphStore {
       observationCoverages: [],
       resolveEntries: null,
     };
-    noteResident(ambientConversationKey(), store);
+    if (!ambientEvicted) noteResident(ambientConversationKey(), store);
   }
   return store;
 }
@@ -203,6 +213,7 @@ export function getGraphStore(): GraphStore {
 export function resetForNewSession(): void {
   residentStores.delete(ambientConversationKey());
   store = null;
+  ambientEvicted = false;
   clearDetailsCache();
 }
 

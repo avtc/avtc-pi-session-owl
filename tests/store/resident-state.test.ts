@@ -80,6 +80,27 @@ describe("graph-store — resident conversation registry", () => {
     expect(getGraphStore()).not.toBe(gA);
   });
 
+  it("a read after the ACTIVE key's eviction never makes a fresh empty state that key's resident state", () => {
+    activateConversation("A");
+    getGraphStore().graph.nodes.set(
+      "n1" as NodeId,
+      makeNode({
+        id: "n1" as NodeId,
+        summary: "A's node",
+        importance: "low",
+        state: "active",
+        parentNode: null,
+        createdAt: "2026-10-13T00:00:00.000Z",
+      }),
+    );
+    evictConversation("A");
+    // a late reader of the evicted conversation (a deferred evaluation) still
+    // gets a store — an empty, transient one
+    expect(getGraphStore().graph.nodes.size).toBe(0);
+    // the key's next arrival is a miss: it cold-loads, never flips onto the empty state
+    expect(activateConversation("A").resident).toBe(false);
+  });
+
   it("resetConversationStates drops every resident state", () => {
     const gDefault = getGraphStore();
     activateConversation("A");

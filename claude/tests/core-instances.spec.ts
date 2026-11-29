@@ -15,7 +15,7 @@ import { log } from "../core/src/log.js";
 import { _resetRunLock } from "../core/src/runtime/run-lock.js";
 import { _resetSessionAffinity } from "../core/src/runtime/session-affinity.js";
 import { encodeObservation, OBSERVATION_TYPE, type ObservationEntry } from "../core/src/store/codecs.js";
-import type { StoreCustomEntry } from "../core/src/store/graph-store.js";
+import { getGraphStore, type StoreCustomEntry } from "../core/src/store/graph-store.js";
 import { makeObservation, type NodeId, type ObsId } from "../core/src/types.js";
 import {
   _resetCoreInstances,
@@ -293,6 +293,19 @@ describe("core multiplexer — serialized swap", () => {
     evictResidentConversation("sA|agent-h");
     const again = await getCore("sA|agent-h");
     expect(ctx.replays).toBeGreaterThan(replays); // the sticky ctxFactory served a cold load
+    expect(observationsInGraph(again)).toEqual(["o1"]);
+  });
+
+  test("a late read after a handoff eviction never hands the key's next pin an empty resident graph", async () => {
+    // The loop's deferred trigger evaluation reads the store after the
+    // handoff evicted it: the read gets an empty transient store, and the
+    // resumed loop's next pin still cold-loads its records.
+    const ctx = makeFakeCtx();
+    const core = await getCore("sA|agent-r", { ctxFactory: () => ctx });
+    appendObs(core, ctx, "o1", "the loop's observation");
+    evictResidentConversation("sA|agent-r");
+    expect(getGraphStore().graph.observations.size).toBe(0); // the late reader
+    const again = await getCore("sA|agent-r");
     expect(observationsInGraph(again)).toEqual(["o1"]);
   });
 
