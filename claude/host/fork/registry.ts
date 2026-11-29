@@ -101,6 +101,9 @@ const forks = new Map<string, ForkState>();
 const gates = new Map<string, Promise<void>>();
 /** Loops whose directory holds no descriptor (no fork) — until their handoff. */
 const notForks = new Set<string>();
+/** The parent rows a PENDING fork's mirror took in ahead of its first row:
+ *  they go again when the base turns out unavailable. */
+const adoptedAhead = new Map<string, { mirror: MirrorWriter; uuids: readonly string[] }>();
 /** A restore in flight per fork (concurrent callers share it). */
 const restores = new Map<string, Promise<Restore>>();
 /** Callers waiting for a fork's entry to change. */
@@ -208,6 +211,10 @@ function describe(point: ForkPoint): string {
 
 function unavailable(key: string, toolUseId: string | null, reason: string): ForkState {
   const next: ForkState = { status: "unavailable", toolUseId, reason };
+  // the fork serves its own state only: the parent rows it took in go first
+  const ahead = adoptedAhead.get(key);
+  adoptedAhead.delete(key);
+  ahead?.mirror.forgetAdopted(ahead.uuids);
   setState(key, next);
   log.info(`fork: base unavailable key=${key} — ${reason}; the fork serves its own state`);
   return next;
@@ -215,6 +222,7 @@ function unavailable(key: string, toolUseId: string | null, reason: string): For
 
 function ready(key: string, toolUseId: string, point: ForkPoint, base: ForkBase, deps: ForkDetectDeps): ForkState {
   const next: ForkState = { status: "ready", toolUseId, point, base };
+  adoptedAhead.delete(key);
   setState(key, next);
   log.info(`fork: base ready key=${key} rows=${base.rows.length} records=${base.records.length}`);
   persistDescriptor(key, base, deps, sessionEnds, FIRST_RETRY);
@@ -765,9 +773,14 @@ export async function forkStepForRow(
   // the fork's own batch (the adopted rows are indexed, never flushed). Only
   // at the detecting row: a later turn's re-created mirror starts empty and
   // its first row bridges to the previous turn's rows once they are loaded.
-  const inherited = forkRowsOf(forks.get(key));
+  const state = forks.get(key);
+  const inherited = forkRowsOf(state);
   if (inherited !== null && forkStorage.mirror.rowByUuid(inherited.point) === undefined) {
     forkStorage.mirror.adoptRows(inherited.rows);
+    // a base still being cut may yet turn out unavailable
+    if (state?.status === "pending") {
+      adoptedAhead.set(key, { mirror: forkStorage.mirror, uuids: inherited.rows.map((r) => r.uuid) });
+    }
   }
 }
 
@@ -789,6 +802,7 @@ export function releaseFork(key: string): void {
   gates.delete(key);
   notForks.delete(key);
   restores.delete(key);
+  adoptedAhead.delete(key);
   wake(key);
 }
 
@@ -801,6 +815,7 @@ export function releaseAllForks(): void {
   gates.clear();
   notForks.clear();
   restores.clear();
+  adoptedAhead.clear();
   for (const key of [...waiters.keys()]) wake(key);
 }
 

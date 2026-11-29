@@ -237,6 +237,26 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
     expect(baseG.records.some((r) => JSON.stringify(r.payload).includes("Build the demo"))).toBe(true);
   });
 
+  test("a later cut that ends with no base takes the parent rows it placed back out of the fork's mirror", async () => {
+    const forkP = await forkFamily("sess-r20", "fn");
+    await harness.dispatch("session.append", { ...row("fn-3", "assistant", [spawnBlock("toolu_fm")]), agentId: "fn" });
+    releaseFork(forkP); // the registry holds no answer for the parent: the cut reads its base later
+    harness.fsRefuse(`${hostState.sessionDirPath(configDir(), "sess-r20", "fn")}/${FORK_BASE_FILENAME}`);
+    harness.setAgentRoster([
+      { id: "fn", type: "fork" },
+      { id: "fm", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("fm-1", "assistant", [spawnBlock("toolu_fm")]), agentId: "fm" });
+    await settle();
+    harness.fsRefuse(null);
+    const keyM = hostState.conversationKey("sess-r20", "fm");
+    expect(forkStateOf(keyM)).toMatchObject({ status: "unavailable" });
+    const mirror = peekSessionStorage(keyM)?.mirror;
+    expect(mirror?.rowByUuid("p0")).toBeUndefined(); // the parent's rows are gone again
+    expect(mirror?.rowByUuid("fn-2")).toBeUndefined();
+    expect(mirror?.rowByUuid("fm-1")).toBeDefined(); // the fork's own row stays
+  });
+
   test("a parent directory read that misses the fork point (a rewrite under it) is taken once more", async () => {
     const forkA = await forkFamily("sess-r13", "ga");
     await harness.dispatch("session.append", { ...row("ga-3", "assistant", [spawnBlock("toolu_gb")]), agentId: "ga" });

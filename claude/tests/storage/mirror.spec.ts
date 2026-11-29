@@ -180,6 +180,21 @@ describe("mirror — sweep (first-recall fill)", () => {
     expect(v3).toBeGreaterThan(v2);
   });
 
+  test("forgetAdopted drops adopted rows only — a row this writer buffered stays", () => {
+    const w = new MirrorWriter(fs, DIR, "forgetProducer");
+    w.adoptRows([row("x", null), row("y", "x")]);
+    w.bufferRow(row("z", "y"));
+    const before = w.rowVersion();
+    w.forgetAdopted(["x", "z", "unknown"]);
+    expect(w.arrivalOrder()).toEqual(["y", "z"]);
+    expect(w.rowByUuid("x")).toBeUndefined();
+    expect(w.rowByUuid("z")).toBeDefined();
+    expect(w.rowVersion()).toBeGreaterThan(before);
+    const after = w.rowVersion();
+    w.forgetAdopted(["x"]); // nothing left to drop: no change
+    expect(w.rowVersion()).toBe(after);
+  });
+
   test("sweep reads all batches in order, builds uuid->file and anchors", async () => {
     const wA = new MirrorWriter(fs, DIR, "proc-A");
     const wB = new MirrorWriter(fs, DIR, "proc-B");

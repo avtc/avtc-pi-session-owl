@@ -129,6 +129,20 @@ export class MirrorWriter {
     }
   }
 
+  /** Drop adopted rows from the in-memory index again (a row this writer
+   *  buffered or flushed stays). */
+  forgetAdopted(uuids: Iterable<string>): void {
+    const own = new Set(this.buffer.map((row) => row.uuid));
+    const gone = new Set<string>();
+    for (const uuid of uuids) {
+      if (own.has(uuid) || this.batchSeqByUuid.has(uuid) || !this.rowsById.delete(uuid)) continue;
+      gone.add(uuid);
+    }
+    if (gone.size === 0) return;
+    this.version += 1;
+    this.order = this.order.filter((uuid) => !gone.has(uuid));
+  }
+
   /** Re-sequence the arrival order by an injected total-order key. File
    *  enumeration order is producer-hash order, not conversation order
    *  (same-seq batches from different processes tie and the directory
