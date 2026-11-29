@@ -12,13 +12,13 @@
 
 import type { RenderGroup } from "../../core/src/format/chunk.js";
 import { log } from "../../core/src/log.js";
-import { decodeObservation, type ObservationEntry } from "../../core/src/store/codecs.js";
+import { decodeObservation, type ObservationEntry, RESCAN_MODE_REUSE } from "../../core/src/store/codecs.js";
 import type { Importance } from "../../core/src/types.js";
 import { errDetail } from "../log/err-detail.js";
-import { conversationKey, getCachedConfigDir, sessionDirPath } from "../state.js";
+import { agentIdOfKey, conversationKey, getCachedConfigDir, sessionDirPath } from "../state.js";
 import type { FsAdapter } from "../storage/fs-adapter.js";
-import { foldLedger, type LedgerRecord } from "../storage/ledger.js";
-import { peekSessionStorage } from "../storage/session-storage.js";
+import { compareFoldOrder, foldLedger, type LedgerRecord } from "../storage/ledger.js";
+import { loadedContextOf, peekSessionStorage } from "../storage/session-storage.js";
 import { forkKeysOf } from "./registry.js";
 
 /** A family member's persisted observation entry. */
@@ -26,6 +26,8 @@ export interface FamilyObservation {
   /** The member's conversation key. */
   readonly from: string;
   readonly entry: ObservationEntry & { readonly coversFromId: string };
+  /** When the member persisted it. */
+  readonly ts: number;
 }
 
 /** The family's persisted observation entries by the first entry each covers. */
@@ -59,16 +61,19 @@ export interface ImportPlan {
 
 const FIRST_GROUP = 0;
 const NEXT = 1;
-const KEY_SEPARATOR = "|";
 const NO_TOKENS = 0;
+/** The ledger kind of a `/owl:rescan` marker. */
+const RESCAN_KIND = "rescan";
 
 /**
  * The imports of a segment's render groups. From the first group on, an
  * entry is taken when it starts at the current group, ends at the last block
  * of that group or a later one, and every record decodes and cites only
- * entries of the groups it covers — of several, the one reaching furthest.
- * The plan stops at the first group no such entry starts at: the frontier
- * only moves forward, so a match past an unobserved group is never taken.
+ * entries of the groups it covers — of several, the one reaching furthest
+ * (of two reaching as far, one with records over an empty verdict, then the
+ * newer: a later observation of a range repairs an earlier one). The plan
+ * stops at the first group no such entry starts at: the frontier only moves
+ * forward, so a match past an unobserved group is never taken.
  */
 export function planImports(groups: readonly RenderGroup[], family: FamilyObservations): ImportPlan {
   const imports: PlannedImport[] = [];
@@ -96,14 +101,16 @@ function furthestImportAt(
   candidates: readonly FamilyObservation[],
   endOf: ReadonlyMap<string, number>,
 ): { planned: PlannedImport; end: number } | null {
-  let best: { planned: PlannedImport; end: number } | null = null;
+  let best: { planned: PlannedImport; end: number; ts: number } | null = null;
   for (const candidate of candidates) {
     const end = endOf.get(candidate.entry.coversUpToId);
-    if (end === undefined || end < at || (best !== null && end <= best.end)) continue;
+    if (end === undefined || end < at) continue;
+    if (best !== null && (end < best.end || (end === best.end && !outranks(candidate, best)))) continue;
     const records = recordsWithin(candidate.entry, groups.slice(at, end + NEXT));
     if (records === null) continue;
     best = {
       end,
+      ts: candidate.ts,
       planned: {
         from: candidate.from,
         firstEntryId: candidate.entry.coversFromId,
@@ -112,7 +119,16 @@ function furthestImportAt(
       },
     };
   }
-  return best;
+  return best === null ? null : { planned: best.planned, end: best.end };
+}
+
+/** Whether an entry reaching as far as the best so far replaces it: records
+ *  over an empty verdict, then the newer. */
+function outranks(candidate: FamilyObservation, best: { planned: PlannedImport; ts: number }): boolean {
+  const hasRecords = candidate.entry.records.length > 0;
+  const bestHasRecords = best.planned.records.length > 0;
+  if (hasRecords !== bestHasRecords) return hasRecords;
+  return candidate.ts > best.ts;
 }
 
 /** The entry's records when each decodes and cites only the covered groups'
@@ -136,24 +152,42 @@ function membersOf(sessionId: string, selfKey: string): string[] {
   return [conversationKey(sessionId, null), ...forkKeysOf(sessionId)].filter((key) => key !== selfKey);
 }
 
-function agentIdOf(key: string): string | null {
-  const bar = key.indexOf(KEY_SEPARATOR);
-  return bar < 0 ? null : key.slice(bar + NEXT);
-}
-
-/** A member's records: from its loaded context when it has one, else read
- *  from its directory (with a resident member's unflushed records). */
-async function recordsOf(key: string, sessionId: string, fs: FsAdapter): Promise<readonly LedgerRecord[]> {
+/** A member's own records, in parts: from its loaded context when it has
+ *  one, else read from its directory — with a resident member's unflushed
+ *  records. A fork's base is never read through it: those records are its
+ *  ancestors' own, read from them. */
+async function ownRecordsOf(
+  key: string,
+  sessionId: string,
+  fs: FsAdapter,
+): Promise<readonly (readonly LedgerRecord[])[]> {
   const storage = peekSessionStorage(key);
-  const shared = storage?.sharedPrepared;
-  if (storage !== undefined && shared !== null && shared !== undefined && shared.sessionId === sessionId) {
-    return [...shared.context.recordsRef.flushed, ...storage.ledger.liveRecords()];
-  }
+  const context = storage === undefined ? null : loadedContextOf(storage, sessionId);
+  if (storage !== undefined && context !== null) return [context.recordsRef.own, storage.ledger.liveRecords()];
   const configDir = getCachedConfigDir();
-  const dir = storage?.dir ?? (configDir === null ? null : sessionDirPath(configDir, sessionId, agentIdOf(key)));
+  const dir = storage?.dir ?? (configDir === null ? null : sessionDirPath(configDir, sessionId, agentIdOfKey(key)));
   if (dir === null) return [];
   const fold = await foldLedger(storage?.fs ?? fs, dir);
-  return [...fold.records, ...(storage?.ledger.liveRecords() ?? [])];
+  return [fold.records, storage?.ledger.liveRecords() ?? []];
+}
+
+/** The latest plain rescan record among a conversation's records (a
+ *  reuse-mode rescan keeps the observations). */
+export function lastPlainRescanOf(parts: Iterable<Iterable<LedgerRecord>>): LedgerRecord | null {
+  let last: LedgerRecord | null = null;
+  for (const records of parts) {
+    for (const record of records) {
+      if (record.kind !== RESCAN_KIND) continue;
+      if ((record.payload as { mode?: unknown } | null)?.mode === RESCAN_MODE_REUSE) continue;
+      if (last === null || compareFoldOrder(record, last) > 0) last = record;
+    }
+  }
+  return last;
+}
+
+/** Whether a record was written after a rescan (always, with none). */
+function after(record: LedgerRecord, rescan: LedgerRecord | null): boolean {
+  return rescan === null || compareFoldOrder(record, rescan) > 0;
 }
 
 function observationOf(record: LedgerRecord): FamilyObservation["entry"] | null {
@@ -167,29 +201,36 @@ function observationOf(record: LedgerRecord): FamilyObservation["entry"] | null 
 
 /**
  * The observation entries the session's other members persisted, by the
- * first entry each covers. A member whose records cannot be read is skipped
- * (its stretches are then observed again).
+ * first entry each covers. A plain rescan voids what came before it: a
+ * member's entries before its own last one, and every entry before the
+ * importer's (`importerRescan` — the members may hold copies of the
+ * importer's discarded observations). A member whose records cannot be read
+ * is skipped (its stretches are then observed again).
  */
 export async function familyObservationsOf(
   sessionId: string,
   selfKey: string,
   fs: FsAdapter,
+  importerRescan: LedgerRecord | null,
 ): Promise<FamilyObservations> {
   const byFirst = new Map<string, FamilyObservation[]>();
   for (const key of membersOf(sessionId, selfKey)) {
-    let records: readonly LedgerRecord[];
+    let parts: readonly (readonly LedgerRecord[])[];
     try {
-      records = await recordsOf(key, sessionId, fs);
+      parts = await ownRecordsOf(key, sessionId, fs);
     } catch (err) {
       log.warn(`fork reuse: the observations of ${key} could not be read: ${errDetail(err)}`);
       continue;
     }
-    for (const record of records) {
-      const entry = observationOf(record);
-      if (entry === null) continue;
-      const list = byFirst.get(entry.coversFromId) ?? [];
-      list.push({ from: key, entry });
-      byFirst.set(entry.coversFromId, list);
+    const memberRescan = lastPlainRescanOf(parts);
+    for (const records of parts) {
+      for (const record of records) {
+        const entry = observationOf(record);
+        if (entry === null || !after(record, memberRescan) || !after(record, importerRescan)) continue;
+        const list = byFirst.get(entry.coversFromId) ?? [];
+        list.push({ from: key, entry, ts: record.ts });
+        byFirst.set(entry.coversFromId, list);
+      }
     }
   }
   return byFirst;

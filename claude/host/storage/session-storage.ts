@@ -123,6 +123,13 @@ export function peekSessionStorage(key: string): SessionStorage | undefined {
   return instances.get(key);
 }
 
+/** A storage set's prepared context when one is loaded for the session
+ *  (null when none is, or it belongs to another session). */
+export function loadedContextOf(storage: SessionStorage, sessionId: string): PreparedContext | null {
+  const shared = storage.sharedPrepared;
+  return shared !== null && shared !== undefined && shared.sessionId === sessionId ? shared.context : null;
+}
+
 /** Flush one assembly's still-buffered rows and records (best-effort,
  *  per-writer: one failing flush never blocks the rest). The durability
  *  seam BEFORE any release — a released writer's buffer is gone with it. */

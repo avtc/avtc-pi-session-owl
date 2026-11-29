@@ -428,8 +428,9 @@ export interface ObserverRunInput {
   /** The gap entries a fork point follows: the gap is cut after each, so no
    *  chunk straddles a fork point (default: no cut). */
   splitAfter?: ReadonlySet<string>;
-  /** The observation entries the conversation's family persisted — read once
-   *  per run that has a shared segment, which then imports the whole entries
+  /** The observation entries the conversation's family persisted — read by a
+   *  run that has a shared segment (and again before a shared segment once
+   *  another member released a claim), which then imports the whole entries
    *  it can before observing the rest (default: nothing is imported). */
   familyObservations?: () => Promise<FamilyObservations>;
   /** The family's claims: the run claims a shared segment's entries while it
@@ -480,14 +481,6 @@ interface WrappedPair {
 
 // --- the run ---------------------------------------------------------------
 
-/**
- * Run the Observer over the unobserved gap: chunk it, run one engine stage per
- * chunk with the `record_observations` tool, validate each record against its
- * chunk's allowed-id set, wrap valid records in `new` nodes, and persist per
- * chunk (an aborted chunk persists nothing for itself). Honors
- * `signal`; a timeout-class abort throws StageTimeoutError; an engine failure
- * propagates (the caller skips + notifies).
- */
 /** The lead-ins of owl's own synthetic transcript rows (the compaction
  *  summary header and the attributed-reasoning row) — rows whose content is
  *  already-observed material by construction. */
@@ -519,6 +512,19 @@ function notOwnSyntheticRow(entry: SessionEntry): boolean {
   return true;
 }
 
+/**
+ * Run the Observer over the unobserved gap: cut it at the session family's
+ * fork points, and per segment — in branch order — import the whole entries
+ * a family member already persisted over a shared segment, claim the rest of
+ * it (first waiting out another member's claim, then re-planning over what
+ * that member persisted), and chunk and observe what is left: one engine
+ * stage per chunk with the `record_observations` tool, each record validated
+ * against its chunk's allowed-id set, valid records wrapped in `new` nodes,
+ * persisted per chunk (an aborted chunk persists nothing for itself). Every
+ * exit releases the run's claim. Honors `signal`; a timeout-class abort
+ * throws StageTimeoutError; an engine failure propagates (the caller skips +
+ * notifies).
+ */
 export async function runObserver(input: ObserverRunInput): Promise<void> {
   const notify = input.notify ?? loggerNotify(log.warn);
   const isEnabled = input.isEnabled ?? (() => true);

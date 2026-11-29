@@ -252,6 +252,39 @@ describe("fork registry — the base cut at the fork point", () => {
     expect(state).toMatchObject({ status: "unavailable", reason: "the parent holds no storage" });
   });
 
+  test("a cut that throws settles as unavailable — never PENDING for good", async () => {
+    io.cut = () => {
+      throw new Error("malformed parent row");
+    };
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    expect(state).toMatchObject({ status: "unavailable" });
+    expect(isForkPending("s|f1")).toBe(false);
+  });
+
+  test("a re-read whose settle throws settles as unavailable — never PENDING for good", async () => {
+    io.candidates = [];
+    await detectFork("s|f1", "toolu_X", deps(io));
+    io.candidates = [{ key: "s", agentId: null, source: source(mainRows) }];
+    io.cut = () => {
+      throw new Error("malformed parent row");
+    };
+    await tick(io);
+    expect(forkStateOf("s|f1")).toMatchObject({ status: "unavailable" });
+  });
+
+  test("a later cut whose assembly throws settles as unavailable", async () => {
+    io.cut = () => ({
+      kind: "later",
+      rows: [],
+      base: Promise.resolve().then(() => {
+        throw new Error("assembly failed");
+      }),
+    });
+    await detectFork("s|f1", "toolu_X", deps(io));
+    await settleMicrotasks();
+    expect(forkStateOf("s|f1")).toMatchObject({ status: "unavailable" });
+  });
+
   test("a failed descriptor write keeps the base ready (logged only)", async () => {
     io.persistFails = true;
     const state = await detectFork("s|f1", "toolu_X", deps(io));

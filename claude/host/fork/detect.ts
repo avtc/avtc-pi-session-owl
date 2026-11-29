@@ -41,6 +41,19 @@ function isAssistantRow(row: unknown): boolean {
   return (row as { message?: { type?: unknown } } | null)?.message?.type === "assistant";
 }
 
+/** Doors whose rows are engine plumbing around a conversation, never a turn
+ *  of it (the grouper drops them). */
+const NON_CONVERSATION_DOORS = new Set(["attachment", "hook-context", "notice", "queue", "note"]);
+
+/** Whether a row is a turn of the conversation — an assistant row or a user
+ *  row through a conversation door (attachments, hook context, notices,
+ *  queue notifications and engine notes are not). */
+export function isConversationRow(row: ClaudeRow): boolean {
+  const type = (row as { message?: { type?: unknown } } | null)?.message?.type;
+  if (type === "assistant") return true;
+  return type === "user" && !NON_CONVERSATION_DOORS.has(String((row as { door?: unknown }).door));
+}
+
 function isForkToolUse(block: Block): block is Block & { id: string } {
   if (block.type !== "tool_use" || block.name !== "Agent" || typeof block.id !== "string") return false;
   const input = block.input as { subagent_type?: unknown } | null | undefined;

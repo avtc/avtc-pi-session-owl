@@ -13,6 +13,7 @@ import {
   familyObservationsOf,
   planImports,
 } from "../../host/fork/reuse.js";
+import { getBinding } from "../../host/runs/bind.js";
 import * as hostState from "../../host/state.js";
 import { getSessionStorage, peekSessionStorage, releaseSessionStorage } from "../../host/storage/session-storage.js";
 import { createHarness } from "../helpers/harness.js";
@@ -30,8 +31,14 @@ const record = (id: string, cites: string[]) => ({
   parentNode: "n1",
 });
 
-function observation(from: string, coversFromId: string, coversUpToId: string, records: unknown[]): FamilyObservation {
-  return { from, entry: { coversFromId, coversUpToId, records: records as never, tokenCount: 0 } };
+function observation(
+  from: string,
+  coversFromId: string,
+  coversUpToId: string,
+  records: unknown[],
+  ts = 0,
+): FamilyObservation {
+  return { from, entry: { coversFromId, coversUpToId, records: records as never, tokenCount: 0 }, ts };
 }
 
 function familyOf(...items: FamilyObservation[]): FamilyObservations {
@@ -91,6 +98,18 @@ describe("fork reuse — the plan of a shared segment", () => {
     expect(planImports(groups, familyOf(foreign)).imports).toEqual([]);
     const broken = observation("main", "u1", "u1", [{ id: 7 }]);
     expect(planImports(groups, familyOf(broken)).imports).toEqual([]);
+  });
+
+  test("of two entries reaching as far, one with records beats an empty verdict, then the newer wins", () => {
+    const groups = [group("u1"), group("u2")];
+    // the member's empty verdict, later repaired with records over the same range
+    const empty = observation("main", "u1", "u1", [], 1);
+    const repaired = observation("main", "u1", "u1", [record("o2", ["u1"])], 2);
+    expect(ranges(planImports(groups, familyOf(empty, repaired)))).toEqual(["main:u1..u1/1"]);
+    expect(ranges(planImports(groups, familyOf(repaired, empty)))).toEqual(["main:u1..u1/1"]);
+    const older = observation("main", "u1", "u1", [record("o3", ["u1"])], 3);
+    const newer = observation("fork", "u1", "u1", [record("o4", ["u1"]), record("o5", ["u1"])], 4);
+    expect(ranges(planImports(groups, familyOf(newer, older)))).toEqual(["fork:u1..u1/2"]);
   });
 
   test("an empty verdict imports with no records; no family imports nothing", () => {
@@ -156,7 +175,7 @@ describe("fork reuse — the family's persisted entries", () => {
     expect(main?.sharedPrepared).toBeTruthy();
     main?.ledger.append("observation", payload("x1", "x2"), "x2");
     getSessionStorage(forkKey, "sess-u1", "fu").ledger.append("observation", payload("y1", "y2"), "y2");
-    const family = await familyObservationsOf("sess-u1", forkKey, fsOf("sess-u1"));
+    const family = await familyObservationsOf("sess-u1", forkKey, fsOf("sess-u1"), null);
     expect(family.get("x1")?.map((o) => [o.from, o.entry.coversUpToId])).toEqual([["sess-u1", "x2"]]);
     expect(family.has("y1")).toBe(false);
   });
@@ -166,13 +185,68 @@ describe("fork reuse — the family's persisted entries", () => {
     const fork = getSessionStorage(forkKey, "sess-u2", "fv");
     fork.ledger.append("observation", payload("y1", "y2"), "y2");
     // resident, unflushed: its live records
-    let family = await familyObservationsOf("sess-u2", "sess-u2", fsOf("sess-u2"));
+    let family = await familyObservationsOf("sess-u2", "sess-u2", fsOf("sess-u2"), null);
     expect(family.get("y1")?.map((o) => o.from)).toEqual([forkKey]);
     // released at its turn end: its directory
     await fork.ledger.flush();
     releaseSessionStorage(forkKey);
-    family = await familyObservationsOf("sess-u2", "sess-u2", fsOf("sess-u2"));
+    family = await familyObservationsOf("sess-u2", "sess-u2", fsOf("sess-u2"), null);
     expect(family.get("y1")?.map((o) => [o.from, o.entry.coversUpToId])).toEqual([[forkKey, "y2"]]);
     expect(family.has("x1")).toBe(false);
+  });
+
+  /** A later write time than every record so far (records order by it). */
+  const later = () => new Promise((r) => setTimeout(r, 5));
+
+  test("a fork with a loaded context offers its own entries only — never the base it inherited", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-u3", transcript_path: "/t/sess-u3.jsonl" });
+    await harness.dispatch("session.append", row("p0", "user", text("Build the demo"), "prompt"));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false });
+    peekSessionStorage("sess-u3")?.ledger.append("observation", payload("x1", "x2"), "p0"); // main's, pre-fork
+    await harness.dispatch("session.append", row("a2", "assistant", [spawnBlock("toolu_fw")]));
+    harness.setAgentRoster([{ id: "fw", type: "fork" }]);
+    await harness.dispatch("session.append", { ...row("fw-1", "assistant", [spawnBlock("toolu_fw")]), agentId: "fw" });
+    await settle();
+    const forkKey = hostState.conversationKey("sess-u3", "fw");
+    await getBinding(forkKey, "sess-u3", "fw").pinCore(); // the fork's context loads with its base
+    expect(peekSessionStorage(forkKey)?.sharedPrepared).toBeTruthy();
+    getSessionStorage(forkKey, "sess-u3", "fw").ledger.append("observation", payload("y1", "y2"), "fw-1");
+    const family = await familyObservationsOf("sess-u3", "sess-u3", fsOf("sess-u3"), null);
+    expect(family.get("y1")?.map((o) => o.from)).toEqual([forkKey]);
+    expect(family.has("x1")).toBe(false); // main's own entry is never offered back through the fork's base
+  });
+
+  test("a member's entries before its own plain rescan are void; a reuse-mode rescan keeps them", async () => {
+    const forkKey = await forkFamily("sess-u4", "fx");
+    const main = peekSessionStorage("sess-u4");
+    if (main === undefined) throw new Error("main storage resident");
+    main.ledger.append("observation", payload("x1", "x2"), "a2");
+    await later();
+    main.ledger.append("rescan", { at: "2026-11-29T00:00:00.000Z", mode: "reuse" }, "a2");
+    await later();
+    main.ledger.append("observation", payload("w1", "w2"), "a2");
+    let family = await familyObservationsOf("sess-u4", forkKey, fsOf("sess-u4"), null);
+    expect([...family.keys()].sort()).toEqual(["w1", "x1"]);
+    await later();
+    main.ledger.append("rescan", { at: "2026-11-29T00:00:01.000Z" }, "a2");
+    await later();
+    main.ledger.append("observation", payload("z1", "z2"), "a2");
+    family = await familyObservationsOf("sess-u4", forkKey, fsOf("sess-u4"), null);
+    expect([...family.keys()]).toEqual(["z1"]);
+  });
+
+  test("the importer's own plain rescan voids every member entry written before it", async () => {
+    const forkKey = await forkFamily("sess-u5", "fy");
+    const fork = getSessionStorage(forkKey, "sess-u5", "fy");
+    fork.ledger.append("observation", payload("y1", "y2"), "fy-1"); // e.g. a copy of main's old entry
+    await later();
+    const main = peekSessionStorage("sess-u5");
+    if (main === undefined) throw new Error("main storage resident");
+    main.ledger.append("rescan", { at: "2026-11-29T00:00:00.000Z" }, "a2");
+    const rescan = main.ledger.liveRecords().at(-1) ?? null;
+    await later();
+    fork.ledger.append("observation", payload("y3", "y4"), "fy-1");
+    const family = await familyObservationsOf("sess-u5", "sess-u5", fsOf("sess-u5"), rescan);
+    expect([...family.keys()]).toEqual(["y3"]);
   });
 });

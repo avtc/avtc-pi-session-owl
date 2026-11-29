@@ -10,8 +10,9 @@
 // the fork's directory is the base's durable definition; the in-memory base
 // is a cache of it.
 
+import { log } from "../../core/src/log.js";
 import type { FsAdapter } from "../storage/fs-adapter.js";
-import type { LedgerRecord } from "../storage/ledger.js";
+import { type LedgerRecord, recordIdOf } from "../storage/ledger.js";
 import type { MirroredRow } from "../storage/mirror.js";
 import type { ForkPoint } from "./detect.js";
 
@@ -36,14 +37,19 @@ export interface ForkBase {
   createdAt: number;
 }
 
-/** A record's identity (stable across ledger rewrites). */
-function recordIdOf(record: LedgerRecord): string {
-  return `${record.producerId}:${record.seq}`;
-}
-
 /** The directory holding a base record's snapshot parts. */
 export function partsDirOf(base: ForkBase, record: LedgerRecord): string {
   return base.inheritedDirs.get(recordIdOf(record)) ?? base.parentDir;
+}
+
+/** What a load serves ahead of its own state from a base: its rows, its
+ *  records, and where each record's snapshot parts live. */
+export function inheritedOf(base: ForkBase): {
+  rows: readonly MirroredRow[];
+  records: readonly LedgerRecord[];
+  partsDirOf: (record: LedgerRecord) => string;
+} {
+  return { rows: base.rows, records: base.records, partsDirOf: (record) => partsDirOf(base, record) };
 }
 
 /** The parent's row reads a base needs. */
@@ -270,11 +276,13 @@ export async function writeForkDescriptor(fs: FsAdapter, forkDir: string, base: 
   await fs.writeText(`${forkDir}/${FORK_BASE_FILENAME}`, `${JSON.stringify(forkDescriptorOf(base))}\n`);
 }
 
-/** Read a fork's descriptor (null when absent or unparseable). */
+/** Read a fork's descriptor: null when absent or unparseable (logged); a
+ *  present file that cannot be read rejects — a fork is never taken for a
+ *  loop without one on a failed read. */
 export async function readForkDescriptor(fs: FsAdapter, forkDir: string): Promise<ForkDescriptor | null> {
-  try {
-    return parseForkDescriptor(await fs.readText(`${forkDir}/${FORK_BASE_FILENAME}`));
-  } catch {
-    return null;
-  }
+  const path = `${forkDir}/${FORK_BASE_FILENAME}`;
+  if ((await fs.stat(path)) === null) return null;
+  const descriptor = parseForkDescriptor(await fs.readText(path));
+  if (descriptor === null) log.warn(`fork: descriptor ${path} is unparseable — read as no descriptor`);
+  return descriptor;
 }

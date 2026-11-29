@@ -19,7 +19,7 @@ import { NO_OP_WIDGET, type StageWidget } from "../../host/runs/seams.js";
 import { StageModelError } from "../../host/runs/stage-errors.js";
 import { clearAllStageRuns, markContextBudgetHit, type StageRunState } from "../../host/stage/runs.js";
 import { handleStageToolCall } from "../../host/stage/tools.js";
-import type { EngineStageRunInput } from "../../shims/pi-agent-core/index.js";
+import type { EngineStageRunInput, StageRunResultLike } from "../../shims/pi-agent-core/index.js";
 import {
   type Behavior,
   branchCustoms,
@@ -1043,6 +1043,7 @@ describe("runObserver — the family's observations of a shared stretch", () => 
           {
             from: "sess-parent",
             entry: { coversFromId: from, coversUpToId: upTo, records: records as never, tokenCount: 9 },
+            ts: 0,
           },
         ],
       ],
@@ -1155,7 +1156,7 @@ describe("runObserver — claims over a shared stretch", () => {
     const byFirst = new Map<string, FamilyObservation[]>();
     for (const entry of coverageOf(rig) as never[]) {
       const first = (entry as { coversFromId: string }).coversFromId;
-      byFirst.set(first, [...(byFirst.get(first) ?? []), { from, entry }]);
+      byFirst.set(first, [...(byFirst.get(first) ?? []), { from, entry, ts: 0 }]);
     }
     return byFirst;
   };
@@ -1186,17 +1187,19 @@ describe("runObserver — claims over a shared stretch", () => {
     fx: FakeRunner,
     family: () => Promise<FamilyObservations>,
     signal: AbortSignal,
+    settings: SessionOwlConfig = WHOLE,
+    widget: StageWidget = NO_OP_WIDGET,
   ): Promise<void> {
     return runObserver({
       core: rig.core,
       store: rig.store,
-      settings: WHOLE,
+      settings,
       unobserved,
       splitAfter,
       familyObservations: family,
       familyClaims: familyClaimsFor(sessionId, key),
       signal,
-      widget: NO_OP_WIDGET,
+      widget,
       runStageFn: fx.runner,
     });
   }
@@ -1207,14 +1210,18 @@ describe("runObserver — claims over a shared stretch", () => {
     const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
     const inCall = opener();
     const gate = opener();
-    let forkSettled = false;
+    const forkDone = opener();
     let forkSettledDuringMainOwn = false;
     const mainFx = makeRunner(
       [
         gated(inCall, gate.opened, "t1"),
         async (input, agentId) => {
-          await ticks();
-          forkSettledDuringMainOwn = forkSettled;
+          // main's own call finishes only once the fork is done (bounded — a
+          // fork still waiting on main's claim would never get there)
+          forkSettledDuringMainOwn = await Promise.race([
+            forkDone.opened.then(() => true),
+            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000)),
+          ]);
           return recordsIds(["m3"])(input, agentId);
         },
       ],
@@ -1235,7 +1242,7 @@ describe("runObserver — claims over a shared stretch", () => {
       familyOf(main, "main"),
       live,
     ).then(() => {
-      forkSettled = true;
+      forkDone.open();
     });
     await ticks();
     expect(forkFx.calls).toHaveLength(0); // the fork waits: its shared chunk is not sent
@@ -1370,6 +1377,143 @@ describe("runObserver — claims over a shared stretch", () => {
     ]);
     expect(coverageOf(fork)[1]?.records.map((r) => r.summary)).toEqual(["obs of t1"]);
   });
+
+  test("a run moving on from a stretch it claimed lets go of it before it waits on the next one", async () => {
+    // main's gap: the shared stretch, a later shared stretch, its own entry —
+    // the fork's: the later stretch and its own entry (it covered the first
+    // before); main observes the first while the fork observes the later one
+    const sessionId = "claims-cross";
+    const unique = () => [msgEntry("u1", `later ${PAD}`, "user"), msgEntry("u2", `later ${PAD}`, "user")];
+    const mainGap = [...shared(), ...unique(), msgEntry("m3", `own ${PAD}`, "user")];
+    const forkGap = [...unique(), msgEntry("f3", `own ${PAD}`, "user")];
+    const main = await rigUp(`${sessionId}-main`, mainGap, true);
+    const fork = await rigUp(`${sessionId}-fork`, forkGap, true);
+    const mainInCall = opener();
+    const mainGate = opener();
+    const forkInCall = opener();
+    const forkGate = opener();
+    const mainFx = makeRunner([gated(mainInCall, mainGate.opened, "t1"), recordsIds(["m3"])], true, "main");
+    const forkFx = makeRunner([gated(forkInCall, forkGate.opened, "u1"), recordsIds(["f3"])], true, "fork");
+    const live = new AbortController().signal;
+    const mainRun = observeAs(
+      main,
+      "main",
+      sessionId,
+      mainGap,
+      new Set(["t2", "u2"]),
+      mainFx,
+      familyOf(fork, "fork"),
+      live,
+    );
+    await mainInCall.opened;
+    const forkRun = observeAs(fork, "fork", sessionId, forkGap, new Set(["u2"]), forkFx, familyOf(main, "main"), live);
+    await forkInCall.opened;
+    mainGate.open(); // main persists t1..t2 and reaches the fork's stretch
+    await ticks();
+    const probe = familyClaimsFor(sessionId, "probe");
+    expect(probe.heldElsewhere(["t1", "t2"])).toBeNull(); // main waits holding nothing
+    expect(probe.heldElsewhere(["u1", "u2"])?.key).toBe("fork");
+    expect(mainFx.calls).toHaveLength(1);
+    forkGate.open();
+    await Promise.all([mainRun, forkRun]);
+    expect(mainFx.calls).toHaveLength(2); // t1..t2 and m3 — u1..u2 is the fork's
+    expect(rangesOf(main)).toEqual([
+      ["t1", "t2"],
+      ["u1", "u2"],
+      ["m3", "m3"],
+    ]);
+    expect(coverageOf(main)[1]?.records.map((r) => r.summary)).toEqual(["obs of u1"]);
+  });
+
+  test("a re-plan after a wait counts what it imports: the batch total is the imports plus the chunks observed", async () => {
+    // main observes the shared stretch as one chunk; the fork (finer
+    // chunks) had planned it as two — after the wait it imports main's one
+    const sessionId = "claims-replan";
+    const FINE = { ...SETTINGS, observerThresholdTokens: 1 };
+    const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
+    const inCall = opener();
+    const gate = opener();
+    const mainFx = makeRunner([gated(inCall, gate.opened, "t1"), recordsIds(["m3"])], true, "main");
+    const forkFx = makeRunner([recordsIds(["f3"])], true, "fork");
+    const widget = recorderWidget();
+    const live = new AbortController().signal;
+    const mainRun = observeAs(main, "main", sessionId, gapWith("m3"), SHARED, mainFx, familyOf(fork, "fork"), live);
+    await inCall.opened;
+    const forkRun = observeAs(
+      fork,
+      "fork",
+      sessionId,
+      gapWith("f3"),
+      SHARED,
+      forkFx,
+      familyOf(main, "main"),
+      live,
+      FINE,
+      widget,
+    );
+    await ticks();
+    gate.open();
+    await Promise.all([mainRun, forkRun]);
+    expect(forkFx.calls).toHaveLength(1);
+    expect(rangesOf(fork)).toEqual([
+      ["t1", "t2"],
+      ["f3", "f3"],
+    ]);
+    const batches = widget.calls.filter((c) => c.startsWith("start:") || c.startsWith("batch:"));
+    expect(batches[0]).toContain('"total":3'); // planned: two chunks of the stretch + its own
+    expect(batches.slice(1)).toEqual(["batch:0/2", "batch:1/2", "batch:2/2"]);
+  });
+
+  test.each([
+    [
+      "an engine failure",
+      (): Partial<StageRunResultLike> => {
+        throw new Error("stage engine failure (refusal): nope");
+      },
+    ],
+    ["a timeout", (): Partial<StageRunResultLike> => ({ timedOut: true })],
+  ])(
+    "a claimant stopped by %s lets go of its claim: the waiter observes the stretch itself",
+    async (_name, outcome) => {
+      const sessionId = `claims-throw-${_name.replace(/\W/g, "")}`;
+      const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+      const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
+      const inCall = opener();
+      const gate = opener();
+      const mainFx = makeRunner(
+        [
+          async () => {
+            inCall.open();
+            await gate.opened;
+            return outcome();
+          },
+        ],
+        true,
+        "main",
+      );
+      const forkFx = makeRunner([recordsIds(["t1"]), recordsIds(["f3"])], true, "fork");
+      const live = new AbortController().signal;
+      const mainRun = observeAs(main, "main", sessionId, gapWith("m3"), SHARED, mainFx, familyOf(fork, "fork"), live);
+      const mainFailed = mainRun.then(
+        () => false,
+        () => true,
+      );
+      await inCall.opened;
+      const forkRun = observeAs(fork, "fork", sessionId, gapWith("f3"), SHARED, forkFx, familyOf(main, "main"), live);
+      await ticks();
+      expect(forkFx.calls).toHaveLength(0);
+      gate.open();
+      expect(await mainFailed).toBe(true);
+      await forkRun;
+      expect(forkFx.calls).toHaveLength(2);
+      expect(rangesOf(fork)).toEqual([
+        ["t1", "t2"],
+        ["f3", "f3"],
+      ]);
+      expect(familyClaimsFor(sessionId, "probe").heldElsewhere(["t1", "t2", "m3", "f3"])).toBeNull();
+    },
+  );
 
   test("a conversation's own stretch never claims and never waits", async () => {
     const sessionId = "claims-own";

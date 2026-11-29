@@ -17,6 +17,7 @@ import {
   forkBaseFor,
   forkPointsOf,
   forkStateOf,
+  prefetchForkBase,
   releaseFork,
 } from "../../host/fork/registry.js";
 import { getBinding } from "../../host/runs/bind.js";
@@ -193,6 +194,64 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
     expect(forkStateOf(forkA)).toBeUndefined(); // an ancestor's restore registers nothing
   });
 
+  test("a parent fork in a later turn (its storage re-created, its context not loaded): the base keeps its earlier turns", async () => {
+    const forkC = await forkFamily("sess-r12", "fc");
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fc" }); // fc's storage goes
+    // fc's next turn: its prompt, then its spawn of fork fd — nothing loads fc's context first
+    await harness.dispatch("session.append", { ...row("fc-3", "user", text("one more"), "prompt"), agentId: "fc" });
+    await harness.dispatch("session.append", { ...row("fc-4", "assistant", [spawnBlock("toolu_fd")]), agentId: "fc" });
+    expect(peekSessionStorage(forkC)?.sharedPrepared ?? null).toBeNull();
+    harness.setAgentRoster([
+      { id: "fc", type: "fork" },
+      { id: "fd", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("fd-1", "assistant", [spawnBlock("toolu_fd")]), agentId: "fd" });
+    await settle();
+    const forkD = hostState.conversationKey("sess-r12", "fd");
+    const baseD = readyBase(forkD);
+    expect(baseD.rows.map((r) => r.uuid)).toEqual(["p0", "r0", "fc-1", "fc-2", "fc-3"]);
+    // the base the detection cut is the one a restore rebuilds
+    const detected = served(baseD);
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fd" });
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fc" });
+    await handoff("sess-r12", "fd");
+    await handoff("sess-r12", "fc");
+    expect(served(await forkBaseFor(forkD, filesOf(forkD)))).toEqual(detected);
+  });
+
+  test("a parent directory read that misses the fork point (a rewrite under it) is taken once more", async () => {
+    const forkA = await forkFamily("sess-r13", "ga");
+    await harness.dispatch("session.append", { ...row("ga-3", "assistant", [spawnBlock("toolu_gb")]), agentId: "ga" });
+    harness.setAgentRoster([
+      { id: "ga", type: "fork" },
+      { id: "gb", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("gb-1", "assistant", [spawnBlock("toolu_gb")]), agentId: "gb" });
+    await settle();
+    const forkB = hostState.conversationKey("sess-r13", "gb");
+    const detected = served(readyBase(forkB));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "gb" });
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "ga" });
+    await handoff("sess-r13", "gb");
+    await handoff("sess-r13", "ga");
+    expect(peekSessionStorage(forkA)).toBeUndefined();
+    // the first listing of fork A's directory comes back empty
+    const dirA = hostState.sessionDirPath(configDir(), "sess-r13", "ga");
+    let listed = false;
+    const racing = filesWith(
+      forkB,
+      (_path, read) => read(),
+      () => false,
+      async (path, list) => {
+        if (path !== dirA || listed) return await list();
+        listed = true;
+        return [];
+      },
+    );
+    expect(served(await forkBaseFor(forkB, racing))).toEqual(detected);
+    expect(listed).toBe(true);
+  });
+
   test("an ancestor gone: the base is unavailable and the fork serves its own state", async () => {
     await harness.dispatch("classic.SessionStart", { session_id: "sess-r4", transcript_path: "/t/sess-r4.jsonl" });
     const key = hostState.conversationKey("sess-r4", "fg");
@@ -235,6 +294,109 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
     releaseFork(key);
     expect(await forkBaseFor(key, filesOf(key))).toBeNull(); // read now: main serves no row x1
     expect(forkStateOf(key)).toMatchObject({ status: "unavailable" });
+  });
+});
+
+/** The loop's store files with reads of one path failing (or held until
+ *  released) — the other calls pass through. */
+function filesWith(
+  key: string,
+  readOf: (path: string, read: () => Promise<string>) => Promise<string>,
+  presentAlso: (path: string) => boolean = () => false,
+  listOf: (path: string, list: () => Promise<string[]>) => Promise<string[]> = (_path, list) => list(),
+): ReturnType<typeof getSessionStorage> {
+  const files = filesOf(key);
+  const fs = files.fs;
+  return {
+    ...files,
+    fs: {
+      readText: (path: string) => readOf(path, () => fs.readText(path)),
+      writeText: (path: string, value: string) => fs.writeText(path, value),
+      listDir: (path: string) => listOf(path, () => fs.listDir(path)),
+      stat: async (path: string) => (presentAlso(path) ? { size: 1 } : await fs.stat(path)),
+    },
+  };
+}
+
+describe("fork restore — a release or a failed read never answers a fork as baseless", () => {
+  /** Files whose FIRST read under `dir` is held until `release()`. */
+  function holdingFirstReadUnder(key: string, dir: string) {
+    let release: (() => void) | null = null;
+    let armed = true;
+    const files = filesWith(key, (path, read) => {
+      if (!armed || !path.startsWith(`${dir}/`)) return read();
+      armed = false;
+      return new Promise<string>((resolve, reject) => {
+        release = () => void read().then(resolve, reject);
+      });
+    });
+    return {
+      files,
+      release: () => (release as (() => void) | null)?.(),
+    };
+  }
+
+  test("a release while the parent's state is read: the waiting resolution restores afresh and gets the base", async () => {
+    const key = await forkFamily("sess-r8", "fw");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fw" });
+    await handoff("sess-r8", "fw");
+    const mainStorage = peekSessionStorage(hostState.conversationKey("sess-r8", null));
+    if (mainStorage === undefined) throw new Error("main storage resident");
+    mainStorage.sharedPrepared = null; // the restore reads main's directory
+    const held = holdingFirstReadUnder(key, hostState.sessionDirPath(configDir(), "sess-r8", null));
+    const resolving = forkBaseFor(key, held.files);
+    await settle();
+    expect(forkStateOf(key)?.status).toBe("pending");
+    releaseFork(key); // the handoff lands while the parent's directory is read
+    held.release();
+    expect(served(await resolving)).toEqual(detected);
+  });
+
+  test("a prefetch the loop's handoff overtakes leaves no entry behind", async () => {
+    const key = await forkFamily("sess-r9", "fx");
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fx" });
+    await handoff("sess-r9", "fx");
+    const held = holdingFirstReadUnder(key, filesOf(key).dir);
+    prefetchForkBase(key, held.files); // the resumed loop's first row
+    await settle();
+    releaseFork(key); // the loop hands off while its descriptor is read
+    held.release();
+    await settle();
+    expect(forkStateOf(key)).toBeUndefined();
+  });
+
+  test("a failed descriptor read rejects and remembers nothing: the next resolution restores", async () => {
+    const key = await forkFamily("sess-r10", "fy");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fy" });
+    await handoff("sess-r10", "fy");
+    const failing = filesWith(key, (path, read) =>
+      path.endsWith(FORK_BASE_FILENAME) ? Promise.reject(new Error("EBUSY")) : read(),
+    );
+    await expect(forkBaseFor(key, failing)).rejects.toThrow("EBUSY");
+    expect(forkStateOf(key)).toBeUndefined();
+    expect(served(await forkBaseFor(key, filesOf(key)))).toEqual(detected);
+  });
+
+  test("a failed read of the parent's state rejects and leaves no answer: the next resolution restores", async () => {
+    const key = await forkFamily("sess-r11", "fz");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fz" });
+    await handoff("sess-r11", "fz");
+    const mainStorage = peekSessionStorage(hostState.conversationKey("sess-r11", null));
+    if (mainStorage === undefined) throw new Error("main storage resident");
+    mainStorage.sharedPrepared = null; // the restore reads main's directory
+    // the parent's own descriptor is present but unreadable
+    const mainDescriptor = `${hostState.sessionDirPath(configDir(), "sess-r11", null)}/${FORK_BASE_FILENAME}`;
+    const failing = filesWith(
+      key,
+      (path, read) => (path === mainDescriptor ? Promise.reject(new Error("EIO")) : read()),
+      (path) => path === mainDescriptor,
+    );
+    await expect(forkBaseFor(key, failing)).rejects.toThrow("EIO");
+    expect(forkStateOf(key)).toBeUndefined();
+    expect(served(await forkBaseFor(key, filesOf(key)))).toEqual(detected);
   });
 });
 

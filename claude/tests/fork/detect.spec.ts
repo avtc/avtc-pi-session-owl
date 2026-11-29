@@ -11,6 +11,7 @@ import {
   forkPointIn,
   forkSpawnOf,
   forkTranscriptPath,
+  isConversationRow,
   type ParentCandidate,
   parseForkContextRef,
   resolveForkPoint,
@@ -76,6 +77,25 @@ describe("forkSpawnOf — a fork loop's first row", () => {
 
   test("a user row never spawns, whatever its blocks", () => {
     expect(forkSpawnOf(row("u1", null, "user", [forkSpawnBlock("toolu_Z")]))).toBeNull();
+  });
+});
+
+describe("isConversationRow — a turn of the conversation", () => {
+  const through = (door: string, type: "user" | "assistant" | "system") =>
+    ({ ...row("x", null, "user", []), door, message: { type, content: [] } }) as unknown as ClaudeRow;
+
+  test("assistant rows and user rows through a conversation door are turns", () => {
+    expect(isConversationRow(through("assistant", "assistant"))).toBe(true);
+    for (const door of ["prompt", "tool-result", "tool-message", "delivery", "response", "command"]) {
+      expect(isConversationRow(through(door, "user"))).toBe(true);
+    }
+  });
+
+  test("attachments, hook context, notices, queue notifications, notes and meta rows are not", () => {
+    for (const door of ["attachment", "hook-context", "notice", "queue", "note"]) {
+      expect(isConversationRow(through(door, "user"))).toBe(false);
+    }
+    expect(isConversationRow(through("prompt", "system"))).toBe(false);
   });
 });
 

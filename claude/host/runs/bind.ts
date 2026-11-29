@@ -62,10 +62,10 @@ import { isConflictPaused } from "../conflicts/pause.js";
 import { type CoreHandle, getCore } from "../core-instances.js";
 import type { StageDumpLocation } from "../dumps/module.js";
 import * as bridge from "../engine-bridge.js";
-import { partsDirOf } from "../fork/base.js";
+import { inheritedOf } from "../fork/base.js";
 import { familyClaimsFor } from "../fork/claims.js";
 import { forkBaseFor, forkPointsOf } from "../fork/registry.js";
-import { type FamilyObservations, familyObservationsOf } from "../fork/reuse.js";
+import { type FamilyObservations, familyObservationsOf, lastPlainRescanOf } from "../fork/reuse.js";
 import { splitAfterIds } from "../fork/segments.js";
 import { type ConfirmFn, makeNotifyAdapter } from "../notify/adapter.js";
 import { checkpointService } from "../rewind/checkpoint-service.js";
@@ -76,7 +76,6 @@ import { captureInitialPrompt } from "../start/initial-prompt.js";
 import { runLedgerHeal } from "../start/ledger-heal.js";
 import * as state from "../state.js";
 import { serveStatusReport } from "../status/report.js";
-import type { LedgerRecord } from "../storage/ledger.js";
 import { getSessionStorage } from "../storage/session-storage.js";
 import { newSnapshotId, persistSnapshotText } from "../storage/snapshot.js";
 import type { PreparedContext } from "../storage/store-context.js";
@@ -238,15 +237,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
       const loaded = await loadStoreState(storage.mirror, storage.ledger, {
         sessionId,
         runAnchor: storage.runAnchor,
-        ...(base !== null
-          ? {
-              inherited: {
-                rows: base.rows,
-                records: base.records,
-                partsDirOf: (record: LedgerRecord) => partsDirOf(base, record),
-              },
-            }
-          : {}),
+        ...(base !== null ? { inherited: inheritedOf(base) } : {}),
         fs: storage.fs,
         transcriptPath: isMainLoop ? state.getCurrentTranscriptPath() : null,
         compactMirror: async () => {
@@ -384,8 +375,13 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
     );
   };
   /** The observation entries the session's other conversations persisted
-   *  (the Observer imports them over the stretches it shares with them). */
-  const familyObservations = (): Promise<FamilyObservations> => familyObservationsOf(sessionId, key, storage.fs);
+   *  (the Observer imports them over the stretches it shares with them) —
+   *  none from before this conversation's own last plain rescan. */
+  const familyObservations = async (): Promise<FamilyObservations> => {
+    const prepared = await preparedCtx();
+    const rescan = lastPlainRescanOf([prepared.recordsRef.flushed, storage.ledger.liveRecords()]);
+    return await familyObservationsOf(sessionId, key, storage.fs, rescan);
+  };
   /** The session family's claims over the stretches it shares (no two
    *  members observe one stretch at once). */
   const familyClaims = familyClaimsFor(sessionId, key);

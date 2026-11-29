@@ -304,6 +304,12 @@ function isCapRefusalText(message: string): boolean {
   return /4194304|4 ?MiB|byte limit|exceeds.*cap/i.test(message);
 }
 
+/** A record's identity: its producer and its seq (stable across ledger
+ *  rewrites). */
+export function recordIdOf(record: Pick<LedgerRecord, "producerId" | "seq">): string {
+  return `${record.producerId}:${record.seq}`;
+}
+
 /** The fold's total order: timestamp, then producer, then the producer's
  *  sequence. */
 export function compareFoldOrder(a: LedgerRecord, b: LedgerRecord): number {

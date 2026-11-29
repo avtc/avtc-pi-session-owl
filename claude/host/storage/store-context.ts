@@ -52,6 +52,7 @@ import {
   type LivePredicate,
   newestLiveCheck,
   quarantineAfterLastLiveCheck,
+  recordIdOf,
 } from "./ledger.js";
 import { type MirroredRow, MirrorWriter, type SweepResult, sweepMirror } from "./mirror.js";
 import { type PartsDir, resolveLoadSnapshot } from "./snapshot.js";
@@ -84,7 +85,7 @@ function mergeFoldOrder(
   while (i < inherited.length || j < own.length) {
     const a = inherited[i];
     const b = own[j];
-    if (b !== undefined && inheritedIds.has(`${b.producerId}:${b.seq}`)) {
+    if (b !== undefined && inheritedIds.has(recordIdOf(b))) {
       j += 1;
       continue;
     }
@@ -332,8 +333,9 @@ export function branchForLeaf(mirror: MirrorWriter, leafId: string | null): stri
 
 export interface PreparedContext {
   ctx: StoreContext;
-  /** The records the next getBranch serves (flushed fold + buffered). */
-  recordsRef: { flushed: LedgerRecord[]; quarantinedDropped: number };
+  /** The records the next getBranch serves (flushed fold + buffered); `own`
+   *  is the conversation's own share of them (a fork's base excluded). */
+  recordsRef: { flushed: LedgerRecord[]; own: LedgerRecord[]; quarantinedDropped: number };
   /** The marker-liveness primitive over the CURRENT branch. */
   isMarkerLive: LivePredicate;
   /** The last served branch (uuid order). */
@@ -398,13 +400,13 @@ export async function prepareStoreContext(
   const runAnchor: RunAnchorHolder = opts.runAnchor ?? { current: null };
   const inherited = opts.inherited ?? null;
   const inheritedRecords = inherited === null ? [] : [...inherited.records].sort(compareFoldOrder);
-  const inheritedIds = new Set(inheritedRecords.map((r) => `${r.producerId}:${r.seq}`));
+  const inheritedIds = new Set(inheritedRecords.map(recordIdOf));
   const partsDir: PartsDir =
-    inherited === null
-      ? dir
-      : (r: LedgerRecord) => (inheritedIds.has(`${r.producerId}:${r.seq}`) ? inherited.partsDirOf(r) : dir);
+    inherited === null ? dir : (r: LedgerRecord) => (inheritedIds.has(recordIdOf(r)) ? inherited.partsDirOf(r) : dir);
   let snapshot: { details: unknown; record: LedgerRecord } | null = null;
   let flushed: LedgerRecord[] = [];
+  /** The conversation's own share of `flushed` (a fork's base excluded). */
+  let ownFlushed: LedgerRecord[] = [];
   let droppedCount = 0;
   // The blind-window DROPS this context has already decided (the start
   // fold's crash window + every detection refold's verdict), sticky for the
@@ -415,7 +417,6 @@ export async function prepareStoreContext(
   // exist), and only already-decided drops stay out. Records the design
   // re-derives (observations) arrive as fresh verdicts after a detection.
   const blindDropped = new Set<string>();
-  const recordIdOf = (r: LedgerRecord): string => `${r.producerId}:${r.seq}`;
   // The ride trace: a record whose marker or `at` row is off the served
   // branch RIDES the fold (kept — verdicts decide drops, never the fold);
   // logged ONCE per prepared context at info level — getBranch runs on every
@@ -498,6 +499,7 @@ export async function prepareStoreContext(
     // a fork's inherited records are a frozen cut of its ancestors: never
     // quarantined here, merged into the served order with the own fold
     flushed = inheritedRecords.length === 0 ? kept : mergeFoldOrder(inheritedRecords, kept, inheritedIds);
+    ownFlushed = inheritedRecords.length === 0 ? kept : kept.filter((r) => !inheritedIds.has(recordIdOf(r)));
     // the fold-level view: how many records the blind set keeps out of THIS
     // fold (sticky across refreshes — construction drops count from the start)
     droppedCount = fold.records.length - kept.length;
@@ -626,6 +628,9 @@ export async function prepareStoreContext(
     recordsRef: {
       get flushed() {
         return flushed;
+      },
+      get own() {
+        return ownFlushed;
       },
       get quarantinedDropped() {
         return droppedCount;

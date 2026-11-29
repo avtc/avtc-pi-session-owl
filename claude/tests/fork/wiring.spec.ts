@@ -8,6 +8,7 @@
 // per-turn release and goes with the subagent's handoff.
 import { beforeEach, describe, expect, test } from "vitest";
 import { getCapture } from "../../host/capture/append-handler.js";
+import { isDeparted } from "../../host/core-instances.js";
 import { FORK_BASE_FILENAME, parseForkDescriptor } from "../../host/fork/base.js";
 import { forkStateOf } from "../../host/fork/registry.js";
 import * as hostState from "../../host/state.js";
@@ -100,6 +101,35 @@ describe("fork wiring — a fork loop's first row resolves its base", () => {
       agentId: "mx",
     });
     expect(forkStateOf(hostState.conversationKey("sess-m", "mx"))).toBeUndefined();
+  });
+
+  test("rows outside the conversation ahead of the spawn row (an attachment, hook context) never hide the fork", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-h", transcript_path: "/t/sess-h.jsonl" });
+    await dispatchMainRows("toolu_H");
+    harness.setAgentRoster([{ id: "fh", type: "fork" }]);
+    await harness.dispatch("session.append", {
+      uuid: "fh-ctx",
+      door: "hook-context",
+      origin: { kind: "hook" },
+      message: { type: "user", content: [{ type: "text", text: "start context" }] },
+      agentId: "fh",
+    });
+    await harness.dispatch("session.append", {
+      uuid: "fh-att",
+      door: "attachment",
+      origin: { kind: "system" },
+      message: { type: "user", content: [{ type: "text", text: "an attachment" }] },
+      agentId: "fh",
+    });
+    await new Promise((r) => setTimeout(r, 20)); // any restore read they started settles first
+    await harness.dispatch("session.append", {
+      ...mainRow("fh-1", "assistant", [spawnBlock("toolu_H")]),
+      agentId: "fh",
+    });
+    expect(forkStateOf(hostState.conversationKey("sess-h", "fh"))).toMatchObject({
+      status: "ready",
+      point: { parentLastUuid: "769d7cbd" },
+    });
   });
 
   test("a spawn mid-loop (the loop forks a child) never makes the spawning loop a fork", async () => {
@@ -228,5 +258,34 @@ describe("fork wiring — the base's lifetime", () => {
     });
     await settle(); // the eviction runs behind the loop's run lock
     expect(forkStateOf(key)).toBeUndefined();
+  });
+
+  test("a handoff ahead of the loop's turn end: the turn end's loads are transient until the loop comes back", async () => {
+    const key = await forkOff("sess-o", "fo", "toolu_O");
+    await harness.dispatch("session.append", {
+      ...mainRow("fo-2", "user", [{ type: "text", text: "Your directive: look" }], "prompt"),
+      agentId: "fo",
+    });
+    await harness.dispatch("classic.SubagentStop", {
+      session_id: "sess-o",
+      agent_id: "fo",
+      agent_transcript_path: "/t/sess-o/subagents/agent-fo.jsonl",
+      agent_type: "fork",
+      stop_hook_active: false,
+    });
+    await settle();
+    expect(isDeparted(key)).toBe(true);
+    expect(forkStateOf(key)).toBeUndefined();
+    // the loop's turn end still pins (its base is read again), then lets go of it
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fo" });
+    await settle();
+    expect(forkStateOf(key)).toBeUndefined();
+    expect(isDeparted(key)).toBe(true);
+    // the resumed loop's first conversation row: it is back
+    await harness.dispatch("session.append", {
+      ...mainRow("fo-3", "user", [{ type: "text", text: "and one more" }], "prompt"),
+      agentId: "fo",
+    });
+    expect(isDeparted(key)).toBe(false);
   });
 });

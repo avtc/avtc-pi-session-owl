@@ -22,6 +22,10 @@ import {
   currentCoreKey,
   evictResidentConversation,
   getCore,
+  isDeparted,
+  markDeparted,
+  noteDepartedTurnEnd,
+  noteLoopRow,
   type Resolver,
   reassertCore,
   reloadCoreFor,
@@ -320,6 +324,44 @@ describe("core multiplexer — serialized swap", () => {
     const again = await getCore("sA");
     expect(ctxA.replays).toBe(replays);
     expect(observationsInGraph(again)).toEqual(["o1"]);
+  });
+
+  test("a departed loop reloaded after its handoff stays resident only while the core serves it", async () => {
+    // A loop keeps pinning after its handoff (its last steps, its turn end,
+    // a trigger launched there): each such load is transient — the state
+    // goes once the core serves another conversation, never for the session.
+    const ctxMain = makeFakeCtx();
+    const ctxLoop = makeFakeCtx();
+    await getCore("sA", { ctxFactory: () => ctxMain });
+    const loop = await getCore("sA|agent-d", { ctxFactory: () => ctxLoop });
+    appendObs(loop, ctxLoop, "o1", "the loop's observation");
+    markDeparted("sA|agent-d", false);
+    evictResidentConversation("sA|agent-d");
+    const late = await getCore("sA|agent-d"); // a late pin: a cold load
+    expect(observationsInGraph(late)).toEqual(["o1"]);
+    await getCore("sA"); // the core serves main
+    const replays = ctxLoop.replays;
+    await getCore("sA|agent-d");
+    expect(ctxLoop.replays).toBeGreaterThan(replays); // cold again — the late load did not stay resident
+  });
+
+  test("a departed loop that comes back (a row after its turn ended) is resident again", async () => {
+    const ctxMain = makeFakeCtx();
+    const ctxLoop = makeFakeCtx();
+    await getCore("sA", { ctxFactory: () => ctxMain });
+    await getCore("sA|agent-r", { ctxFactory: () => ctxLoop });
+    markDeparted("sA|agent-r", false);
+    evictResidentConversation("sA|agent-r");
+    noteLoopRow("sA|agent-r"); // a row of the turn still running: the loop has not come back
+    expect(isDeparted("sA|agent-r")).toBe(true);
+    noteDepartedTurnEnd("sA|agent-r");
+    noteLoopRow("sA|agent-r"); // the resumed loop's first row
+    expect(isDeparted("sA|agent-r")).toBe(false);
+    await getCore("sA|agent-r");
+    await getCore("sA");
+    const replays = ctxLoop.replays;
+    await getCore("sA|agent-r");
+    expect(ctxLoop.replays).toBe(replays); // a resident flip
   });
 
   test("reloadCoreFor is a no-op for a key that is not live (the next swap loads fresh)", async () => {

@@ -150,6 +150,20 @@ export function conversationKey(sessionId: string, agentId: string | null): stri
   return agentId ? `${sessionId}|${agentId}` : sessionId;
 }
 
+const KEY_SEPARATOR = "|";
+
+/** The session a conversation key belongs to. */
+export function sessionIdOfKey(key: string): string {
+  const bar = key.indexOf(KEY_SEPARATOR);
+  return bar < 0 ? key : key.slice(0, bar);
+}
+
+/** The agent loop a conversation key names (null for the main conversation). */
+export function agentIdOfKey(key: string): string | null {
+  const bar = key.indexOf(KEY_SEPARATOR);
+  return bar < 0 ? null : key.slice(bar + KEY_SEPARATOR.length);
+}
+
 /**
  * Get-or-create the conversation's state. Called from the first event that
  * carries the key. Returns the (possibly existing) ConversationState.

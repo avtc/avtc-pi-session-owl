@@ -130,6 +130,7 @@ function registerDispose(key: string): void {
     teardownEpoch += 1;
     factories.delete(key);
     graphStore.evictConversation(key); // session.end drops the resident state
+    departed.delete(key);
     if (currentKey === key) currentKey = null;
   };
   (dispose as { key?: string }).key = `core:${key}`;
@@ -176,6 +177,34 @@ export function evictResidentConversation(key: string): void {
   graphStore.evictConversation(key);
   if (currentKey === key) currentKey = null;
   log.info(`handoff: evicted resident state key=${key}`);
+}
+
+/** Subagent loops past their handoff. A loop keeps pinning after it (its
+ *  last steps, its turn end, a trigger launched there): such a load is
+ *  transient — its state goes once the core serves another conversation. The
+ *  mark goes when the loop comes back (its first row after its turn ended)
+ *  and with the conversation's teardown. */
+const departed = new Map<string, { turnEnded: boolean }>();
+
+/** A loop handed off (`turnEnded`: its turn already ended — every row from
+ *  now on is a resumed loop's). */
+export function markDeparted(key: string, turnEnded: boolean): void {
+  departed.set(key, { turnEnded });
+}
+
+export function isDeparted(key: string): boolean {
+  return departed.has(key);
+}
+
+/** A departed loop's turn ended: its next row is a resumed loop's. */
+export function noteDepartedTurnEnd(key: string): void {
+  const mark = departed.get(key);
+  if (mark !== undefined) mark.turnEnded = true;
+}
+
+/** A row of a loop arrived: a departed loop whose turn ended is back. */
+export function noteLoopRow(key: string): void {
+  if (departed.get(key)?.turnEnded === true) departed.delete(key);
 }
 
 // ---- the swap -----------------------------------------------------------------
@@ -306,6 +335,7 @@ export function getCore(key: string, options: CoreOptions = {}): Promise<CoreHan
   const run = pump.then(async (): Promise<CoreHandle> => {
     if (key === currentKey) return handleFor(key);
     const lock = await acquireAcrossSwap(mode);
+    const leaving = currentKey;
     try {
       await swapTo(key);
       if (teardownEpoch !== epochAtCall) {
@@ -327,6 +357,8 @@ export function getCore(key: string, options: CoreOptions = {}): Promise<CoreHan
     } finally {
       lock.release();
     }
+    // a departed loop's late load goes once the core serves another key
+    if (leaving !== null && leaving !== key && departed.has(leaving)) graphStore.evictConversation(leaving);
     return handleFor(key);
   });
   // the chain's tail must never reject (the NEXT queued call would inherit
@@ -377,6 +409,7 @@ export function _resetCoreInstances(): void {
   graphStore.resetConversationStates(); // every resident graph state is test-scoped
   currentKey = null;
   factories.clear();
+  departed.clear();
   pump = Promise.resolve();
   // forward, never back: a switch still in flight reads its epoch stale
   teardownEpoch += 1;

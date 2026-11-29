@@ -65,8 +65,17 @@ import {
 } from "../host/conflicts/pause.js";
 import type { TimelineEvent } from "../host/conflicts/timeline.js";
 import { parseTimelines } from "../host/conflicts/timeline.js";
-import { evictResidentConversation, getCore, reloadCoreFor } from "../host/core-instances.js";
+import {
+  evictResidentConversation,
+  getCore,
+  isDeparted,
+  markDeparted,
+  noteDepartedTurnEnd,
+  noteLoopRow,
+  reloadCoreFor,
+} from "../host/core-instances.js";
 import * as bridge from "../host/engine-bridge.js";
+import { isConversationRow } from "../host/fork/detect.js";
 import { forkStepForRow, isForkPending, releaseAllForks, releaseFork } from "../host/fork/registry.js";
 import { installYieldLane } from "../host/graph/regex-sandbox.js";
 import { mergePaneKeybindings } from "../host/keys/pane-bindings.js";
@@ -1394,6 +1403,8 @@ async function onSessionAppend($: any, e: AnyEvent, next: Next) {
         // a fork loop's base is resolved before its first row is captured
         // (a later row waits for that resolution)
         if (agentId !== null) {
+          // a turn of a loop that handed off and ended: the loop is back
+          if (isConversationRow(e as unknown as ClaudeRow)) noteLoopRow(conv.key);
           await forkStepForRow(conv.key, sessionId, agentId, e as unknown as ClaudeRow, {
             sessionTranscriptPath: state.getCurrentTranscriptPath(),
             readText: (p) => bridge.currentServices().fsRead(p),
@@ -1923,6 +1934,12 @@ async function onTurnComplete($: any, e: AnyEvent, next: Next) {
         releaseSessionStorage(key);
         checkpointService().releaseKey(key);
         releaseBinding(key); // the binding follows its loop out
+        if (isDeparted(key)) {
+          // the handoff came first: this turn end's pins re-read the fork's
+          // base, which goes again (the loop's next row is a resume)
+          noteDepartedTurnEnd(key);
+          releaseFork(key);
+        }
       }
     }
   } catch (err) {
@@ -2758,9 +2775,14 @@ async function onClassicSubagentStop(_$: any, e: AnyEvent, next: Next) {
   const sessionId = typeof e.session_id === "string" ? e.session_id : "";
   if (agentId !== "" && sessionId !== "") {
     const key = `${sessionId}|${agentId}`;
+    // from now on a load of the loop is transient (its last pins still
+    // come); a loop whose turn already ended (its capture went) is back at
+    // its next row
+    markDeparted(key, getCapture(key) === undefined);
     void (async () => {
       try {
         await awaitIdle(key);
+        if (!isDeparted(key)) return; // the loop came back meanwhile
         evictResidentConversation(key);
         // a fork's base goes with its resident state (a resume restores it)
         releaseFork(key);

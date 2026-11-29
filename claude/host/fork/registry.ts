@@ -8,17 +8,22 @@ import { errDetail } from "../log/err-detail.js";
 import { loadStoreState } from "../start/backfill.js";
 import { sessionLaneSettled } from "../start/compact-mirror.js";
 import { ledgerHealSettled } from "../start/ledger-heal.js";
-import { conversationKey, getCachedConfigDir, sessionDirPath } from "../state.js";
+import { conversationKey, getCachedConfigDir, sessionDirPath, sessionIdOfKey } from "../state.js";
 import type { FsAdapter } from "../storage/fs-adapter.js";
 import { foldLedger, type LedgerRecord, LedgerWriter } from "../storage/ledger.js";
 import { type MirroredRow, MirrorWriter } from "../storage/mirror.js";
-import { getSessionStorage, peekSessionStorage } from "../storage/session-storage.js";
+import {
+  getSessionStorage,
+  loadedContextOf,
+  peekSessionStorage,
+  type SessionStorage,
+} from "../storage/session-storage.js";
 import {
   baseRowsOf,
   type ForkBase,
   type ForkDescriptor,
   forkBaseFrom,
-  partsDirOf,
+  inheritedOf,
   readForkDescriptor,
   restoredBaseFrom,
   writeForkDescriptor,
@@ -28,6 +33,7 @@ import {
   type ForkPoint,
   forkSpawnOf,
   forkTranscriptPath,
+  isConversationRow,
   type ParentCandidate,
   parseForkContextRef,
   resolveForkPoint,
@@ -91,22 +97,42 @@ const gates = new Map<string, Promise<void>>();
 /** Loops whose directory holds no descriptor (no fork) — until their handoff. */
 const notForks = new Set<string>();
 /** A restore in flight per fork (concurrent callers share it). */
-const restores = new Map<string, Promise<ForkBase | null>>();
+const restores = new Map<string, Promise<ForkBase | null | typeof RELEASED>>();
 /** Callers waiting for a fork's entry to change. */
 const waiters = new Map<string, Array<() => void>>();
+/** Per fork: how often its entry was released. A resolution a release
+ *  overtakes answers nothing — the descriptor on disk still defines the
+ *  base, so a caller that needs it resolves afresh. */
+const releases = new Map<string, number>();
+/** Bumped at session end: a resolution spanning it answers no base. */
+let sessionEnds = 0;
+const RELEASED = Symbol("released");
+type Resolution = ForkBase | null | typeof RELEASED;
+
+interface Epoch {
+  sessionEnds: number;
+  releases: number;
+}
+
+function epochOf(key: string): Epoch {
+  return { sessionEnds, releases: releases.get(key) ?? 0 };
+}
+
+/** How a resolution begun at `epoch` was overtaken: undefined when it was
+ *  not, null (no base) when the session ended, RELEASED when the entry was
+ *  released. */
+function overtakenSince(key: string, epoch: Epoch): null | typeof RELEASED | undefined {
+  if (sessionEnds !== epoch.sessionEnds) return null;
+  if ((releases.get(key) ?? 0) !== epoch.releases) return RELEASED;
+  return undefined;
+}
 /** Per session: each known fork's point (fork key → parentLastUuid). A point
  *  outlives its fork's handoff — the session's other conversations keep
  *  cutting their Observer gaps at it — and goes at session end. */
 const familyPoints = new Map<string, Map<string, string>>();
-const KEY_SEPARATOR = "|";
-
-function sessionOfKey(key: string): string {
-  const bar = key.indexOf(KEY_SEPARATOR);
-  return bar < 0 ? key : key.slice(0, bar);
-}
 
 function noteForkPoint(key: string, point: ForkPoint): void {
-  const sessionId = sessionOfKey(key);
+  const sessionId = sessionIdOfKey(key);
   const points = familyPoints.get(sessionId) ?? new Map<string, string>();
   points.set(key, point.parentLastUuid);
   familyPoints.set(sessionId, points);
@@ -236,7 +262,7 @@ function retryPending(key: string, toolUseId: string, pending: ForkState, deps: 
       else if (ref !== null) unavailable(key, toolUseId, `the parent row ${ref.parentLastUuid} is not resident`);
       else retryPending(key, toolUseId, pending, deps, attempt + 1);
     })().catch((err: unknown) => {
-      log.warn(`fork: reference re-read failed key=${key}: ${errDetail(err)}`);
+      if (forks.get(key) === pending) unavailable(key, toolUseId, `the detection failed: ${errDetail(err)}`);
     });
   });
 }
@@ -254,14 +280,21 @@ export function detectFork(key: string, toolUseId: string, deps: ForkDetectDeps)
   const pending: ForkState = { status: "pending", toolUseId, point: null, rows: null };
   setState(key, pending);
   const run = (async (): Promise<ForkState> => {
-    const ref = await readRef(deps);
-    if (forks.get(key) !== pending) return forks.get(key) ?? pending; // released meanwhile
-    const point = resolveForkPoint(deps.candidates(), toolUseId, ref);
-    if (point !== null) return settle(key, toolUseId, point, deps);
-    if (ref !== null) return unavailable(key, toolUseId, `the parent row ${ref.parentLastUuid} is not resident`);
-    log.info(`fork: base pending key=${key} toolUseId=${toolUseId} — waiting for the fork transcript's reference`);
-    retryPending(key, toolUseId, pending, deps, FIRST_RETRY);
-    return pending;
+    try {
+      const ref = await readRef(deps);
+      if (forks.get(key) !== pending) return forks.get(key) ?? pending; // released meanwhile
+      const point = resolveForkPoint(deps.candidates(), toolUseId, ref);
+      if (point !== null) return settle(key, toolUseId, point, deps);
+      if (ref !== null) return unavailable(key, toolUseId, `the parent row ${ref.parentLastUuid} is not resident`);
+      log.info(`fork: base pending key=${key} toolUseId=${toolUseId} — waiting for the fork transcript's reference`);
+      retryPending(key, toolUseId, pending, deps, FIRST_RETRY);
+      return pending;
+    } catch (err) {
+      // a detection that throws settles as no base: a PENDING entry would
+      // hold the fork's capture and triggers until its handoff
+      if (forks.get(key) !== pending) return forks.get(key) ?? pending;
+      return unavailable(key, toolUseId, `the detection failed: ${errDetail(err)}`);
+    }
   })();
   const gate = run.then(
     () => undefined,
@@ -299,9 +332,13 @@ export interface ForkRowIo {
 
 /**
  * Cut a resident parent's state at a fork point: its served rows at once;
- * its records at once when its prepared context is loaded, else after its
- * ledger is folded on the timer lane — the live writer's mark is taken now,
- * so the later read cannot let the parent's post-fork records in.
+ * its records at once when its prepared context is loaded, else read on the
+ * timer lane — the live writer's mark is taken now, so the later read cannot
+ * let the parent's post-fork records in. The main conversation's resident
+ * rows are complete (its records are folded from its directory); a parent
+ * subagent's re-created mirror may still miss its earlier turns, so its
+ * served state is read from its directory the way a restore reads it (the
+ * rows at hand only place the fork's first row).
  */
 function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): BaseCut {
   const storage = peekSessionStorage(point.parentKey);
@@ -309,36 +346,46 @@ function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): Base
   const parentState = forks.get(point.parentKey);
   if (parentState?.status === "pending") return { kind: "none", reason: "the parent fork's own base is still pending" };
   const parentBase = parentState?.status === "ready" ? parentState.base : null;
-  const shared = storage.sharedPrepared;
-  const prepared = shared !== null && shared !== undefined && shared.sessionId === sessionId ? shared.context : null;
-  const rows = baseRowsOf(
-    storage.mirror,
-    prepared === null ? null : (leafId) => prepared.branchThrough(leafId),
-    point.parentLastUuid,
-  );
-  if (rows === null) return { kind: "none", reason: `the parent does not serve the row ${point.parentLastUuid}` };
   const live = { producerId: storage.ledger.producerId, lastSeq: storage.ledger.lastSeq };
   const createdAt = io.now();
-  const assemble = (ownRecords: readonly LedgerRecord[]): ForkBase =>
+  const assemble = (served: ServedState): ForkBase =>
     forkBaseFrom({
       point,
       parentSessionId: sessionId,
       parentDir: storage.dir,
-      rows,
-      ownRecords,
+      rows: served.rows,
+      ownRecords: served.records,
       live,
       parentBase,
       createdAt,
     });
-  if (prepared !== null) {
-    return { kind: "ready", base: assemble([...prepared.recordsRef.flushed, ...storage.ledger.liveRecords()]) };
-  }
-  const base = new Promise<ForkBase>((resolve, reject) => {
-    io.after(0, () => {
-      foldLedger(storage.fs, storage.dir).then(
-        (fold) => resolve(assemble([...fold.records, ...storage.ledger.liveRecords()])),
-        reject,
+  const now = servedNow(storage, sessionId, point.parentLastUuid);
+  if (now === null) return { kind: "none", reason: `the parent does not serve the row ${point.parentLastUuid}` };
+  if (now !== undefined) return { kind: "ready", base: assemble(now) };
+  const rows = baseRowsOf(storage.mirror, null, point.parentLastUuid);
+  if (rows === null) return { kind: "none", reason: `the parent does not serve the row ${point.parentLastUuid}` };
+  const configDir = getCachedConfigDir();
+  if (configDir === null) return { kind: "none", reason: "the config dir is not resolved" };
+  const read = async (): Promise<ServedState | null> => {
+    if (point.parentAgentId !== null) {
+      return await servedFromDirectory(
+        { parentSessionId: sessionId, parentAgentId: point.parentAgentId, parentLastUuid: point.parentLastUuid },
+        configDir,
+        storage.dir,
+        parentBase,
+        storage.fs,
       );
+    }
+    await sessionLaneSettled(configDir, sessionId);
+    await ledgerHealSettled(storage.dir);
+    const fold = await foldLedger(storage.fs, storage.dir);
+    return { rows, records: [...fold.records, ...storage.ledger.liveRecords()] };
+  };
+  const base = new Promise<ForkBase | null>((resolve, reject) => {
+    io.after(0, () => {
+      read()
+        .then((served) => (served === null ? null : assemble(served)))
+        .then(resolve, reject);
     });
   });
   return { kind: "later", rows, base };
@@ -356,35 +403,64 @@ export interface ForkStoreFiles {
  * The base a loop serves ahead of its own state: a ready fork's base; a
  * PENDING fork's once it settles; a fork with no entry (resumed after its
  * handoff, or after a restart) has its base restored from its descriptor.
- * Null for a loop that is no fork, whose base is unavailable, or that was
- * released while its base resolved.
+ * Null for a loop that is no fork or whose base is unavailable. A release
+ * while the base resolves never answers "no base" — the base is resolved
+ * afresh (its descriptor still defines it). A failed read rejects and leaves
+ * no answer behind: the next resolution reads again.
  */
 export async function forkBaseFor(key: string, files: ForkStoreFiles): Promise<ForkBase | null> {
+  for (;;) {
+    const resolved = await resolveOnce(key, files);
+    if (resolved !== RELEASED) return resolved;
+  }
+}
+
+/** Start a loop's base resolution ahead of its first load (a resumed fork's
+ *  first row). Unlike a load's resolution, a release overtaking it ends it —
+ *  the loop that left needs no base. */
+export function prefetchForkBase(key: string, files: ForkStoreFiles): void {
+  void resolveOnce(key, files).catch((err: unknown) => {
+    log.warn(`fork: restore failed key=${key}: ${errDetail(err)}`);
+  });
+}
+
+/** One resolution of a loop's base (RELEASED when a release overtook it). */
+async function resolveOnce(key: string, files: ForkStoreFiles): Promise<Resolution> {
+  const epoch = epochOf(key);
   let state = forks.get(key);
   while (state?.status === "pending") {
     await changeOf(key);
+    const overtaken = overtakenSince(key, epoch);
+    if (overtaken !== undefined) return overtaken;
     state = forks.get(key);
-    if (state === undefined) return null; // released while it resolved
   }
   if (state?.status === "ready") return state.base;
   if (state?.status === "unavailable" || notForks.has(key)) return null;
-  const inFlight = restores.get(key);
-  if (inFlight !== undefined) return await inFlight;
-  const run = restore(key, files);
-  restores.set(key, run);
-  void run.finally(() => {
-    if (restores.get(key) === run) restores.delete(key);
-  });
-  return await run;
+  let run = restores.get(key);
+  if (run === undefined) {
+    const started = restore(key, files, epoch);
+    const forget = (): void => {
+      if (restores.get(key) === started) restores.delete(key);
+    };
+    started.then(forget, forget);
+    restores.set(key, started);
+    run = started;
+  }
+  const resolved = await run;
+  if (resolved === RELEASED) return RELEASED;
+  return overtakenSince(key, epoch) ?? resolved;
 }
 
 type Restored = { base: ForkBase; from: "memory" | "directory" } | { base: null; reason: string };
 
 /** Read a loop's descriptor; a fork's base is then restored (PENDING
- *  meanwhile), a loop without one is remembered as no fork. */
-async function restore(key: string, files: ForkStoreFiles): Promise<ForkBase | null> {
+ *  meanwhile), a loop without one is remembered as no fork. A release
+ *  meanwhile installs nothing; a failed read drops the PENDING entry. */
+async function restore(key: string, files: ForkStoreFiles, epoch: Epoch): Promise<Resolution> {
   const descriptor = await readForkDescriptor(files.fs, files.dir);
-  if (forks.has(key)) return await forkBaseFor(key, files); // detected meanwhile
+  const overtaken = overtakenSince(key, epoch);
+  if (overtaken !== undefined) return overtaken;
+  if (forks.has(key)) return await resolveOnce(key, files); // detected meanwhile
   if (descriptor === null) {
     notForks.add(key);
     return null;
@@ -405,9 +481,15 @@ async function restore(key: string, files: ForkStoreFiles): Promise<ForkBase | n
   try {
     restored = await restoreFrom(descriptor, files.fs, new Set([key]));
   } catch (err) {
-    restored = { base: null, reason: `the parent's state could not be read: ${errDetail(err)}` };
+    // a failed read is no answer: the entry goes, the next resolution reads
+    // again (a baseless load of a fork would mint ids over its base's)
+    if (forks.get(key) === pending) {
+      forks.delete(key);
+      wake(key);
+    }
+    throw err;
   }
-  if (forks.get(key) !== pending) return null; // released meanwhile
+  if (forks.get(key) !== pending) return overtakenSince(key, epoch) ?? RELEASED;
   if (restored.base === null) {
     unavailable(key, null, restored.reason);
     return null;
@@ -469,65 +551,96 @@ interface ServedState {
   records: readonly LedgerRecord[];
 }
 
-/** The parent's served state from its memory — only when its context is
- *  loaded (a re-created mirror alone may still miss its earlier turns). */
-function servedInMemory(parentKey: string, d: ForkDescriptor): ServedState | null {
-  const storage = peekSessionStorage(parentKey);
-  const shared = storage?.sharedPrepared;
-  if (storage === undefined || shared === null || shared === undefined || shared.sessionId !== d.parentSessionId) {
-    return null;
-  }
-  const prepared = shared.context;
-  const rows = baseRowsOf(storage.mirror, (leafId) => prepared.branchThrough(leafId), d.parentLastUuid);
+/** A resident conversation's served state through a row, from its memory:
+ *  undefined when its context is not loaded (a re-created mirror alone may
+ *  still miss its earlier turns), null when it does not serve the row. */
+function servedNow(storage: SessionStorage, sessionId: string, parentLastUuid: string): ServedState | null | undefined {
+  const prepared = loadedContextOf(storage, sessionId);
+  if (prepared === null) return undefined;
+  const rows = baseRowsOf(storage.mirror, (leafId) => prepared.branchThrough(leafId), parentLastUuid);
   if (rows === null) return null;
   return { rows, records: [...prepared.recordsRef.flushed, ...storage.ledger.liveRecords()] };
 }
 
-/** The parent's served state loaded from its directory through read-only
- *  writers (after any in-flight rewrite of it settled); a resident parent
- *  whose context is not loaded adds its unflushed rows and records. */
+/** The parent's served state from its memory — only when its context is
+ *  loaded and serves the fork point. */
+function servedInMemory(parentKey: string, d: ForkDescriptor): ServedState | null {
+  const storage = peekSessionStorage(parentKey);
+  return storage === undefined ? null : (servedNow(storage, d.parentSessionId, d.parentLastUuid) ?? null);
+}
+
+/** Where a parent serves a fork from: its conversation and the fork point. */
+type ParentAt = Pick<ForkDescriptor, "parentSessionId" | "parentAgentId" | "parentLastUuid">;
+
+/** The parent's served state loaded from its directory; a read that finds no
+ *  fork point or fails is taken once more — a store rewrite may have started
+ *  under it (a reader waits for an in-flight rewrite, never holds one off). */
 async function servedFromDirectory(
-  d: ForkDescriptor,
+  at: ParentAt,
   configDir: string,
   parentDir: string,
   parentBase: ForkBase | null,
   fs: FsAdapter,
 ): Promise<ServedState | null> {
-  const resident = peekSessionStorage(conversationKey(d.parentSessionId, d.parentAgentId));
-  await sessionLaneSettled(configDir, d.parentSessionId);
+  try {
+    const served = await readServed(at, configDir, parentDir, parentBase, fs);
+    if (served !== null) return served;
+    log.info(`fork: ${parentDir} serves no row ${at.parentLastUuid} — reading once more`);
+  } catch (err) {
+    log.info(`fork: reading ${parentDir} failed (${errDetail(err)}) — reading once more`);
+  }
+  return await readServed(at, configDir, parentDir, parentBase, fs);
+}
+
+/** One read of a parent's served state from its directory through read-only
+ *  writers (after any in-flight rewrite of it settled); a resident parent
+ *  whose context is not loaded adds its unflushed rows and records. */
+async function readServed(
+  at: ParentAt,
+  configDir: string,
+  parentDir: string,
+  parentBase: ForkBase | null,
+  fs: FsAdapter,
+): Promise<ServedState | null> {
+  const resident = peekSessionStorage(conversationKey(at.parentSessionId, at.parentAgentId));
+  await sessionLaneSettled(configDir, at.parentSessionId);
   await ledgerHealSettled(parentDir);
   const mirror = new MirrorWriter(fs, parentDir, RESTORE_PRODUCER);
   const ledger = new LedgerWriter(fs, parentDir, RESTORE_PRODUCER);
   const loaded = await loadStoreState(mirror, ledger, {
-    sessionId: d.parentSessionId,
+    sessionId: at.parentSessionId,
     fs,
     transcriptPath: null,
-    ...(parentBase !== null
-      ? {
-          inherited: {
-            rows: parentBase.rows,
-            records: parentBase.records,
-            partsDirOf: (record: LedgerRecord) => partsDirOf(parentBase, record),
-          },
-        }
-      : {}),
+    ...(parentBase !== null ? { inherited: inheritedOf(parentBase) } : {}),
   });
   if (resident !== undefined) {
     const live = resident.mirror;
     mirror.adoptRows(live.arrivalOrder().flatMap((uuid) => live.rowByUuid(uuid) ?? []));
   }
   const prepared = loaded.prepared;
-  const rows = baseRowsOf(mirror, (leafId) => prepared.branchThrough(leafId), d.parentLastUuid);
+  const rows = baseRowsOf(mirror, (leafId) => prepared.branchThrough(leafId), at.parentLastUuid);
   if (rows === null) return null;
   return { rows, records: [...prepared.recordsRef.flushed, ...(resident?.ledger.liveRecords() ?? [])] };
+}
+
+/** Whether a loop's capture already holds a turn of its conversation. */
+function conversationBegun(key: string): boolean {
+  const own = getCapture(key);
+  if (own === undefined) return false;
+  for (const cached of own.rowCache.values()) {
+    if (isConversationRow(cached)) return true;
+  }
+  return false;
 }
 
 /**
  * The capture body's fork step for an agent loop's row, run BEFORE the row is
  * captured: a row arriving while the loop's detection runs waits for it; the
- * loop's FIRST row, when it is a fork spawn, starts the detection and waits
- * for its synchronous part. Any other first row starts a resumed fork's
- * restore off the capture path (no fork: one descriptor read, remembered).
+ * loop's FIRST conversation row (rows around the conversation — attachments,
+ * hook context — decide nothing), when it is a fork spawn, starts the
+ * detection and waits for its synchronous part. Any other first conversation
+ * row starts a resumed fork's restore off the capture path (no fork: one
+ * descriptor read, remembered).
  */
 export async function forkStepForRow(
   key: string,
@@ -541,17 +654,17 @@ export async function forkStepForRow(
     await inFlight;
     return;
   }
-  if (forks.has(key) || notForks.has(key)) return;
-  const own = getCapture(key);
-  if (own !== undefined && own.rowCache.size > 0) return; // a spawn mid-loop: this loop forks a child
+  if (forks.has(key) || !isConversationRow(row)) return;
+  if (conversationBegun(key)) return; // a spawn mid-loop: this loop forks a child
   const forkStorage = getSessionStorage(key, sessionId, agentId);
   const spawn = forkSpawnOf(row);
   if (spawn === null) {
-    void forkBaseFor(key, forkStorage).catch((err: unknown) => {
-      log.warn(`fork: restore failed key=${key}: ${errDetail(err)}`);
-    });
+    if (!notForks.has(key)) prefetchForkBase(key, forkStorage);
     return;
   }
+  // the loop's first conversation row is a fork spawn: a descriptor read
+  // that answered "no fork" before it (a pin ahead of the row) is overruled
+  notForks.delete(key);
   await detectFork(key, spawn.toolUseId, {
     candidates: () => parentCandidatesFor(sessionId, key),
     transcriptPath:
@@ -585,6 +698,7 @@ function forkRowsOf(state: ForkState | undefined): { rows: readonly MirroredRow[
 /** Drop one fork's registry entry (its pending re-reads stop at their next
  *  attempt). */
 export function releaseFork(key: string): void {
+  releases.set(key, (releases.get(key) ?? 0) + 1);
   forks.delete(key);
   gates.delete(key);
   notForks.delete(key);
@@ -594,6 +708,8 @@ export function releaseFork(key: string): void {
 
 /** Drop every fork's registry entry and every known fork point (session end). */
 export function releaseAllForks(): void {
+  sessionEnds += 1;
+  releases.clear();
   familyPoints.clear();
   forks.clear();
   gates.clear();
