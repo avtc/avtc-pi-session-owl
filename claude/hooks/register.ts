@@ -66,6 +66,7 @@ import {
 import type { TimelineEvent } from "../host/conflicts/timeline.js";
 import { parseTimelines } from "../host/conflicts/timeline.js";
 import {
+  clearDepartedMarks,
   evictResidentConversation,
   getCore,
   isDeparted,
@@ -1469,6 +1470,7 @@ async function teardownSessions(opts: { flush: boolean }): Promise<void> {
   if (opts.flush) await flushAllSessionStorage();
   releaseAllCaptures();
   releaseAllForks();
+  clearDepartedMarks();
   releaseAllSessionStorage();
   releaseAllBindings();
   clearAllStageRuns();

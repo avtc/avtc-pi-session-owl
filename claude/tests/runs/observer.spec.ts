@@ -1109,6 +1109,27 @@ describe("runObserver — the family's observations of a shared stretch", () => 
     expect(coverage[0]).toMatchObject({ coversFromId: "t1", coversUpToId: "t2", records: [] });
   });
 
+  test("a run that only imports empty verdicts asks no model and warns of nothing", async () => {
+    const shared = gap().slice(0, 2);
+    const r = await rigUp("obs-reuse-quiet", shared, true);
+    const notes: string[] = [];
+    const fx = makeRunner([]);
+    await runObserver({
+      core: r.core,
+      store: r.store,
+      settings: WHOLE,
+      unobserved: shared,
+      splitAfter: SHARED,
+      familyObservations: async () => familyWith("t1", "t2", []),
+      signal: new AbortController().signal,
+      widget: NO_OP_WIDGET,
+      notify: (m) => notes.push(m),
+      runStageFn: fx.runner,
+    });
+    expect(fx.calls).toHaveLength(0);
+    expect(notes).not.toContain("Observer returned no observations");
+  });
+
   test("the conversation's own stretch never imports — even an entry matching it", async () => {
     const { fx, coverage } = await observe(
       "obs-reuse-own",
@@ -1514,6 +1535,84 @@ describe("runObserver — claims over a shared stretch", () => {
       expect(familyClaimsFor(sessionId, "probe").heldElsewhere(["t1", "t2", "m3", "f3"])).toBeNull();
     },
   );
+
+  test("a run disabled while it waits on a claim stops at once: no model call after the wait", async () => {
+    const sessionId = "claims-disabled";
+    const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
+    const inCall = opener();
+    const gate = opener();
+    const mainCtl = new AbortController();
+    const mainFx = makeRunner([gated(inCall, gate.opened, null)], true, "main");
+    const forkFx = makeRunner([recordsIds(["t1"]), recordsIds(["f3"])], true, "fork");
+    const mainRun = observeAs(
+      main,
+      "main",
+      sessionId,
+      gapWith("m3"),
+      SHARED,
+      mainFx,
+      familyOf(fork, "fork"),
+      mainCtl.signal,
+    );
+    await inCall.opened;
+    let enabled = true;
+    const forkRun = runObserver({
+      core: fork.core,
+      store: fork.store,
+      settings: WHOLE,
+      unobserved: gapWith("f3"),
+      splitAfter: SHARED,
+      familyObservations: familyOf(main, "main"),
+      familyClaims: familyClaimsFor(sessionId, "fork"),
+      isEnabled: () => enabled,
+      signal: new AbortController().signal,
+      widget: NO_OP_WIDGET,
+      runStageFn: forkFx.runner,
+    });
+    await ticks();
+    enabled = false; // switched off while the fork waits
+    mainCtl.abort(); // the claimant leaves the stretch unobserved
+    gate.open();
+    await Promise.all([mainRun, forkRun]);
+    expect(forkFx.calls).toHaveLength(0);
+    expect(rangesOf(fork)).toEqual([]);
+  });
+
+  test("a stretch's claim goes once its last chunk is persisted and flushed — before a Builder pass, before the rest", async () => {
+    const sessionId = "claims-early";
+    const rig = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const probe = familyClaimsFor(sessionId, "probe");
+    const holderOfShared = () => probe.heldElsewhere(["t1", "t2"])?.key ?? null;
+    const flushes: Array<string | null> = [];
+    const builds: Array<string | null> = [];
+    const fx = makeRunner([recordsIds(["t1"]), recordsIds(["m3"])], true, "main");
+    await runObserver({
+      core: rig.core,
+      store: rig.store,
+      settings: WHOLE,
+      unobserved: gapWith("m3"),
+      splitAfter: SHARED,
+      familyObservations: async () => new Map(),
+      familyClaims: familyClaimsFor(sessionId, "main"),
+      flushLedger: async () => {
+        flushes.push(holderOfShared());
+      },
+      maybeBuild: async () => {
+        builds.push(holderOfShared());
+        return false;
+      },
+      signal: new AbortController().signal,
+      widget: NO_OP_WIDGET,
+      runStageFn: fx.runner,
+    });
+    // the stretch's records are on disk while it is still claimed (a waiter
+    // reads them from the directory once the storage is released) …
+    expect(flushes[0]).toBe("main");
+    // … and no Builder pass runs under the claim
+    expect(builds).toEqual([null, null]);
+    expect(holderOfShared()).toBeNull();
+  });
 
   test("a conversation's own stretch never claims and never waits", async () => {
     const sessionId = "claims-own";

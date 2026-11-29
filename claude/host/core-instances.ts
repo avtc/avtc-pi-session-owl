@@ -65,7 +65,7 @@ import * as sessionAffinity from "../core/src/runtime/session-affinity.js";
 import type { StoreContext } from "../core/src/store/graph-store.js";
 import * as graphStore from "../core/src/store/graph-store.js";
 import { errDetail } from "./log/err-detail.js";
-import { ensureConversation } from "./state.js";
+import { agentIdOfKey, type ConversationState, ensureConversation, sessionIdOfKey } from "./state.js";
 
 export type { StoreContext };
 /** The entry-resolver seam type (from the details module). */
@@ -116,15 +116,14 @@ function randomBase(): string {
   return `owl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function parseKey(key: string): { sessionId: string; agentId: string | null } {
-  const bar = key.indexOf("|");
-  if (bar === -1) return { sessionId: key, agentId: null };
-  return { sessionId: key.slice(0, bar), agentId: key.slice(bar + 1) };
+/** The conversation a key names (ensured). */
+function conversationOfKey(key: string): ConversationState {
+  return ensureConversation(sessionIdOfKey(key), agentIdOfKey(key));
 }
 
 /** Wire this key's teardown into its registry entry (session.end runs these). */
 function registerDispose(key: string): void {
-  const conversation = ensureConversation(parseKey(key).sessionId, parseKey(key).agentId);
+  const conversation = conversationOfKey(key);
   if (conversation.dispose.some((d) => (d as { key?: string }).key === `core:${key}`)) return;
   const dispose = () => {
     teardownEpoch += 1;
@@ -140,7 +139,7 @@ function registerDispose(key: string): void {
 function handleFor(key: string): CoreHandle {
   return {
     key,
-    conversation: ensureConversation(parseKey(key).sessionId, parseKey(key).agentId),
+    conversation: conversationOfKey(key),
     store: graphStore,
     details,
     runLock,
@@ -205,6 +204,12 @@ export function noteDepartedTurnEnd(key: string): void {
 /** A row of a loop arrived: a departed loop whose turn ended is back. */
 export function noteLoopRow(key: string): void {
   if (departed.get(key)?.turnEnded === true) departed.delete(key);
+}
+
+/** Drop every departed mark (session end — a stopped loop no conversation
+ *  was served for has no teardown of its own to drop its mark). */
+export function clearDepartedMarks(): void {
+  departed.clear();
 }
 
 // ---- the swap -----------------------------------------------------------------

@@ -288,4 +288,20 @@ describe("fork wiring — the base's lifetime", () => {
     });
     expect(isDeparted(key)).toBe(false);
   });
+
+  test("a loop that never served a conversation leaves no departed mark past its session", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-q", transcript_path: "/t/sess-q.jsonl" });
+    // a stop of a loop no conversation was ever ensured for (a stage run, another mod's loop)
+    await harness.dispatch("classic.SubagentStop", {
+      session_id: "sess-q",
+      agent_id: "stage-run",
+      agent_transcript_path: "/t/sess-q/subagents/agent-stage-run.jsonl",
+      agent_type: "general-purpose",
+      stop_hook_active: false,
+    });
+    await settle();
+    expect(isDeparted("sess-q|stage-run")).toBe(true);
+    await harness.dispatch("session.end", { reason: "exit" });
+    expect(isDeparted("sess-q|stage-run")).toBe(false);
+  });
 });

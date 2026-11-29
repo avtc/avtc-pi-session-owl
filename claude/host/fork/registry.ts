@@ -8,7 +8,7 @@ import { errDetail } from "../log/err-detail.js";
 import { loadStoreState } from "../start/backfill.js";
 import { sessionLaneSettled } from "../start/compact-mirror.js";
 import { ledgerHealSettled } from "../start/ledger-heal.js";
-import { conversationKey, getCachedConfigDir, sessionDirPath, sessionIdOfKey } from "../state.js";
+import { agentIdOfKey, conversationKey, getCachedConfigDir, sessionDirPath, sessionIdOfKey } from "../state.js";
 import type { FsAdapter } from "../storage/fs-adapter.js";
 import { foldLedger, type LedgerRecord, LedgerWriter } from "../storage/ledger.js";
 import { type MirroredRow, MirrorWriter } from "../storage/mirror.js";
@@ -80,6 +80,9 @@ export interface ForkDetectDeps {
   cutBase(point: ForkPoint): BaseCut;
   /** Persist a ready base's descriptor (a rejection is logged). */
   persist(base: ForkBase): Promise<void>;
+  /** The fork's own store files: a descriptor already there wins over the
+   *  detection — the base is restored from it, never cut again later. */
+  files?: ForkStoreFiles;
 }
 
 /** The timer-lane re-reads of a PENDING fork's reference line. */
@@ -267,6 +270,27 @@ function retryPending(key: string, toolUseId: string, pending: ForkState, deps: 
   });
 }
 
+/** Whether a loop's directory holds a fork descriptor (one present but
+ *  unreadable counts: the restore reads it again). */
+async function holdsDescriptor(files: ForkStoreFiles): Promise<boolean> {
+  try {
+    return (await readForkDescriptor(files.fs, files.dir)) !== null;
+  } catch {
+    return true;
+  }
+}
+
+/** A spawn row of a fork whose descriptor is already written (the row
+ *  arrived again after the loop's handoff): its base is restored from the
+ *  descriptor — a cut now would take in what the parent did since. */
+async function restoreKnown(key: string, pending: ForkState, files: ForkStoreFiles): Promise<ForkState> {
+  log.info(`fork: key=${key} holds a descriptor already — its base is restored from it`);
+  forks.delete(key);
+  wake(key);
+  await forkBaseFor(key, files);
+  return forks.get(key) ?? pending;
+}
+
 /**
  * Detect a fork loop's base at its first row. The parent rows answer
  * synchronously; the fork transcript's reference line is read once (it wins
@@ -281,6 +305,10 @@ export function detectFork(key: string, toolUseId: string, deps: ForkDetectDeps)
   setState(key, pending);
   const run = (async (): Promise<ForkState> => {
     try {
+      if (deps.files !== undefined && (await holdsDescriptor(deps.files))) {
+        if (forks.get(key) !== pending) return forks.get(key) ?? pending;
+        return await restoreKnown(key, pending, deps.files);
+      }
       const ref = await readRef(deps);
       if (forks.get(key) !== pending) return forks.get(key) ?? pending; // released meanwhile
       const point = resolveForkPoint(deps.candidates(), toolUseId, ref);
@@ -315,8 +343,9 @@ function parentCandidatesFor(sessionId: string, forkKey: string): ParentCandidat
   const main = getCapture(mainKey);
   if (main !== undefined) candidates.push({ key: mainKey, agentId: null, source: main.mirror });
   for (const cap of residentCaptures()) {
-    if (cap.key === mainKey || cap.key === forkKey || !cap.key.startsWith(`${mainKey}|`)) continue;
-    candidates.push({ key: cap.key, agentId: cap.key.slice(mainKey.length + 1), source: cap.mirror });
+    const agentId = agentIdOfKey(cap.key);
+    if (cap.key === forkKey || agentId === null || sessionIdOfKey(cap.key) !== sessionId) continue;
+    candidates.push({ key: cap.key, agentId, source: cap.mirror });
   }
   return candidates;
 }
@@ -338,17 +367,20 @@ export interface ForkRowIo {
  * rows are complete (its records are folded from its directory); a parent
  * subagent's re-created mirror may still miss its earlier turns, so its
  * served state is read from its directory the way a restore reads it (the
- * rows at hand only place the fork's first row).
+ * rows at hand only place the fork's first row). A parent subagent the
+ * registry holds no answer for (a fork whose restore failed, or whose
+ * descriptor is still being read) has its own base resolved first.
  */
 function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): BaseCut {
   const storage = peekSessionStorage(point.parentKey);
   if (storage === undefined) return { kind: "none", reason: `the parent ${point.parentKey} holds no storage` };
   const parentState = forks.get(point.parentKey);
   if (parentState?.status === "pending") return { kind: "none", reason: "the parent fork's own base is still pending" };
-  const parentBase = parentState?.status === "ready" ? parentState.base : null;
+  const parentUnknown = point.parentAgentId !== null && parentState === undefined && !notForks.has(point.parentKey);
+  const knownBase = parentState?.status === "ready" ? parentState.base : null;
   const live = { producerId: storage.ledger.producerId, lastSeq: storage.ledger.lastSeq };
   const createdAt = io.now();
-  const assemble = (served: ServedState): ForkBase =>
+  const assemble = (served: ServedState, parentBase: ForkBase | null): ForkBase =>
     forkBaseFrom({
       point,
       parentSessionId: sessionId,
@@ -359,33 +391,35 @@ function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): Base
       parentBase,
       createdAt,
     });
-  const now = servedNow(storage, sessionId, point.parentLastUuid);
-  if (now === null) return { kind: "none", reason: `the parent does not serve the row ${point.parentLastUuid}` };
-  if (now !== undefined) return { kind: "ready", base: assemble(now) };
+  if (!parentUnknown) {
+    const now = servedNow(storage, sessionId, point.parentLastUuid);
+    if (now === null) return { kind: "none", reason: `the parent does not serve the row ${point.parentLastUuid}` };
+    if (now !== undefined) return { kind: "ready", base: assemble(now, knownBase) };
+  }
   const rows = baseRowsOf(storage.mirror, null, point.parentLastUuid);
   if (rows === null) return { kind: "none", reason: `the parent does not serve the row ${point.parentLastUuid}` };
   const configDir = getCachedConfigDir();
   if (configDir === null) return { kind: "none", reason: "the config dir is not resolved" };
-  const read = async (): Promise<ServedState | null> => {
+  const read = async (): Promise<ForkBase | null> => {
     if (point.parentAgentId !== null) {
-      return await servedFromDirectory(
+      const parentBase = parentUnknown ? await forkBaseFor(point.parentKey, storage) : knownBase;
+      const served = await servedFromDirectory(
         { parentSessionId: sessionId, parentAgentId: point.parentAgentId, parentLastUuid: point.parentLastUuid },
         configDir,
         storage.dir,
         parentBase,
         storage.fs,
       );
+      return served === null ? null : assemble(served, parentBase);
     }
     await sessionLaneSettled(configDir, sessionId);
     await ledgerHealSettled(storage.dir);
     const fold = await foldLedger(storage.fs, storage.dir);
-    return { rows, records: [...fold.records, ...storage.ledger.liveRecords()] };
+    return assemble({ rows, records: [...fold.records, ...storage.ledger.liveRecords()] }, knownBase);
   };
   const base = new Promise<ForkBase | null>((resolve, reject) => {
     io.after(0, () => {
-      read()
-        .then((served) => (served === null ? null : assemble(served)))
-        .then(resolve, reject);
+      read().then(resolve, reject);
     });
   });
   return { kind: "later", rows, base };
@@ -453,6 +487,18 @@ async function resolveOnce(key: string, files: ForkStoreFiles): Promise<Resoluti
 
 type Restored = { base: ForkBase; from: "memory" | "directory" } | { base: null; reason: string };
 
+/** The fork point a descriptor records. */
+function pointOfDescriptor(descriptor: ForkDescriptor): ForkPoint {
+  return {
+    parentKey: conversationKey(descriptor.parentSessionId, descriptor.parentAgentId),
+    parentAgentId: descriptor.parentAgentId,
+    parentLastUuid: descriptor.parentLastUuid,
+    basis: "descriptor",
+    derivedUuid: null,
+    refUuid: null,
+  };
+}
+
 /** Read a loop's descriptor; a fork's base is then restored (PENDING
  *  meanwhile), a loop without one is remembered as no fork. A release
  *  meanwhile installs nothing; a failed read drops the PENDING entry. */
@@ -465,14 +511,7 @@ async function restore(key: string, files: ForkStoreFiles, epoch: Epoch): Promis
     notForks.add(key);
     return null;
   }
-  const point: ForkPoint = {
-    parentKey: conversationKey(descriptor.parentSessionId, descriptor.parentAgentId),
-    parentAgentId: descriptor.parentAgentId,
-    parentLastUuid: descriptor.parentLastUuid,
-    basis: "descriptor",
-    derivedUuid: null,
-    refUuid: null,
-  };
+  const point = pointOfDescriptor(descriptor);
   const pending: ForkState = { status: "pending", toolUseId: null, point, rows: null };
   setState(key, pending);
   noteForkPoint(key, point);
@@ -541,6 +580,7 @@ async function parentBaseOf(
   if (forks.has(parentKey)) return { kind: "base", base: await forkBaseFor(parentKey, { fs, dir: parentDir }) };
   const descriptor = await readForkDescriptor(fs, parentDir);
   if (descriptor === null) return { kind: "base", base: null };
+  noteForkPoint(parentKey, pointOfDescriptor(descriptor)); // the family's points up the chain
   const restored = await restoreFrom(descriptor, fs, seen);
   if (restored.base === null) return { kind: "none", reason: `the parent's own base: ${restored.reason}` };
   return { kind: "base", base: restored.base };
@@ -673,6 +713,7 @@ export async function forkStepForRow(
     after: io.after,
     cutBase: (point) => cutFromParent(point, sessionId, io),
     persist: (base) => writeForkDescriptor(forkStorage.fs, forkStorage.dir, base),
+    files: forkStorage,
   });
   // The base rows enter the fork's mirror before its first row is captured:
   // that row's inferred parent is then the fork point — a durable edge in

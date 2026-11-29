@@ -564,6 +564,8 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
   let stageOpened = false;
   let done = 0;
   let totalRecords = 0;
+  // the chunks the model was asked to observe (imports need no call)
+  let observedChunks = 0;
   // unit-commit: one durable release every CHUNK_FLUSH_EVERY completed chunk
   // checkpoints (N counts CHUNKS, not extracted records — a kill mid-run
   // loses at most that unit) + a boundary drain when the run ends with a
@@ -576,10 +578,46 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     chunksSinceFlush = 0;
     if (input.flushLedger !== undefined) await input.flushLedger();
   };
-  /** Persist one covered range: its records wrapped in fresh `new` roots
-   *  (the mid-catch-up Builder may fold after them), or the empty verdict.
-   *  False when the run was aborted meanwhile. */
-  const persistRange = async (range: CoveredRange, records: readonly RecordObservation[]): Promise<boolean> => {
+  /** Drain a partial unit: the records persisted since the last checkpoint
+   *  (a failed flush is logged — the next checkpoint carries them). */
+  const drainUnit = async (): Promise<void> => {
+    if (chunksSinceFlush === 0 || input.flushLedger === undefined) return;
+    chunksSinceFlush = 0;
+    try {
+      await input.flushLedger();
+    } catch (flushErr) {
+      runsLog("observer unit flush failed", flushErr);
+    }
+  };
+  // the claim this run holds over its current shared segment
+  let held: { readonly segment: number; readonly release: () => void } | null = null;
+  /** Let go of the held claim. What the run persisted under it is flushed
+   *  first: a waiter reads it again — from the directory once this
+   *  conversation's storage was released. */
+  const letGo = async (): Promise<void> => {
+    if (held === null) return;
+    const { release } = held;
+    held = null;
+    try {
+      await drainUnit();
+    } finally {
+      release();
+    }
+  };
+  /** Let go of the claim once the unit at `index` ends its segment. */
+  const letGoAfter = async (index: number): Promise<void> => {
+    if (held === null || units[index]?.segment !== held.segment) return;
+    if (segmentEnd(units, index, held.segment) === index + 1) await letGo();
+  };
+  /** Persist the covered range of the unit at `index`: its records wrapped
+   *  in fresh `new` roots (the mid-catch-up Builder may fold after them), or
+   *  the empty verdict. A segment's claim goes with its last unit. False when
+   *  the run was aborted meanwhile. */
+  const persistRange = async (
+    range: CoveredRange,
+    records: readonly RecordObservation[],
+    index: number,
+  ): Promise<boolean> => {
     // Every await before this one (the model call, the family read) is a
     // cross-key window: a parallel conversation's event swaps the
     // process-global core mid-run, and the persist below reads it LIVE —
@@ -594,12 +632,14 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
         tokenCount: EMPTY_RECORDS,
       });
       await unitFlush(); // the skip marker rides the same unit checkpoints
+      await letGoAfter(index);
       return true;
     }
     totalRecords += records.length;
     persistChunk(core, store, range, records, entryById, localResolver);
     await unitFlush(); // a unit checkpoint (the drain gathers every 5)
     input.widget.invalidateRoots();
+    await letGoAfter(index); // a Builder pass never runs under a claim
     // Mid-catch-up Builder: fold the accumulated `new` roots when the
     // trigger says so; the stage re-asserts after a built fold.
     if (input.maybeBuild !== undefined) {
@@ -629,12 +669,6 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     input.widget.setBatch(batchOffset + done, batchTotal);
     logImports(replanned);
   };
-  // the claim this run holds over its current shared segment
-  let held: { readonly segment: number; readonly release: () => void } | null = null;
-  const releaseHeld = (): void => {
-    held?.release();
-    held = null;
-  };
   /**
    * Make the unit at `index` ready to run. A claim ends with its segment. A
    * shared segment's first chunk to observe first takes in what the other
@@ -646,7 +680,7 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     for (;;) {
       const unit = units[index];
       if (unit === undefined) return true;
-      if (held !== null && held.segment !== unit.segment) releaseHeld();
+      if (held !== null && held.segment !== unit.segment) await letGo();
       if (claims === undefined || held !== null || unit.kind !== "observe" || !unit.shared) return true;
       const released = claims.othersReleased();
       if (released !== familyReadAt) {
@@ -667,6 +701,12 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
       if (input.signal.aborted) return false;
     }
   };
+  /** Whether the master switch is off now (the stop is logged). */
+  const disabledNow = (): boolean => {
+    if (isEnabled()) return false;
+    runsLog(`observer: stopping: session-owl disabled (after ${done}/${totalChunks} chunks)`);
+    return true;
+  };
   const ledger = makeLedgerHook(WIDGET_STAGE);
   const dumpHandle =
     input.dumps !== undefined && input.dumps !== null && input.settings.debugDumpLimit > 0
@@ -681,11 +721,11 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
       if (input.signal.aborted) return;
       // live master switch: disabling mid-run stops at the next chunk
       // boundary — completed chunks are durable, the tail re-observes later.
-      if (!isEnabled()) {
-        runsLog(`observer: stopping: session-owl disabled (after ${done}/${totalChunks} chunks)`);
-        return;
-      }
+      // It is read again after the gate: a wait for another member's claim
+      // may be long.
+      if (disabledNow()) return;
       if (!(await gateUnit(chunkIndex))) return;
+      if (disabledNow()) return;
       const unit = units[chunkIndex];
       if (unit === undefined) break;
       // a family member's entry over a shared stretch: written as this
@@ -693,10 +733,11 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
       if (unit.kind === "import") {
         done += 1;
         input.widget.setBatch(batchOffset + done, batchTotal);
-        if (!(await persistRange(unit.planned, unit.planned.records))) return;
+        if (!(await persistRange(unit.planned, unit.planned.records, chunkIndex))) return;
         continue;
       }
       const chunk = unit.chunk;
+      observedChunks += 1;
 
       const records: RecordObservation[] = [];
       const toolState: RecordToolState = { attempted: 0, duplicateAbort: false };
@@ -866,7 +907,7 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
       // 0 records — the model's verdict, or the call was aborted mid-flight
       // (an aborted call is NOT a verdict: the range stays unobserved).
       if (records.length === EMPTY_RECORDS && input.signal.aborted) return;
-      if (!(await persistRange(chunk, records))) return;
+      if (!(await persistRange(chunk, records, chunkIndex))) return;
       // an all-bad chunk (every record cited a foreign id) — the user is warned.
       if (toolState.attempted > EMPTY_RECORDS && records.length === EMPTY_RECORDS) {
         notify("Observer skipped a chunk: all observations cited invalid source ids", "warning");
@@ -878,7 +919,7 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
 
     if (input.signal.aborted) return;
 
-    if (totalRecords === EMPTY_RECORDS) {
+    if (totalRecords === EMPTY_RECORDS && observedChunks > NONE) {
       notify("Observer returned no observations", "warning");
     }
   } catch (cause) {
@@ -887,19 +928,11 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     runsLog("observer run failed", cause);
     throw cause;
   } finally {
-    // the last segment's claim (also on the abort/error exit: a waiter then
-    // observes the leftovers itself)
-    releaseHeld();
     // boundary: drain a partial unit (records persisted since the last
-    // checkpoint — also covers the abort/error exit)
-    if (chunksSinceFlush > 0 && input.flushLedger !== undefined) {
-      chunksSinceFlush = 0;
-      try {
-        await input.flushLedger();
-      } catch (flushErr) {
-        runsLog("observer unit flush failed", flushErr);
-      }
-    }
+    // checkpoint — also covers the abort/error exit), then let go of the
+    // last segment's claim (a waiter observes the leftovers itself)
+    await letGo();
+    await drainUnit();
     if (stageOpened) input.widget.endStage();
     if (dumpHandle !== null && headerWritten && input.dumps !== undefined && input.dumps !== null) {
       try {

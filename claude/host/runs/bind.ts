@@ -65,7 +65,7 @@ import * as bridge from "../engine-bridge.js";
 import { inheritedOf } from "../fork/base.js";
 import { familyClaimsFor } from "../fork/claims.js";
 import { forkBaseFor, forkPointsOf } from "../fork/registry.js";
-import { type FamilyObservations, familyObservationsOf, lastPlainRescanOf } from "../fork/reuse.js";
+import { type FamilyObservations, familyObservationsOf } from "../fork/reuse.js";
 import { splitAfterIds } from "../fork/segments.js";
 import { type ConfirmFn, makeNotifyAdapter } from "../notify/adapter.js";
 import { checkpointService } from "../rewind/checkpoint-service.js";
@@ -214,7 +214,9 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
     // mid-session (its live index already holds every row — adoption dedups
     // to a no-op), and pi is structurally immune (each subagent runs its own
     // process, whose boot backfill adopts from disk at start).
-    prepared ??= (async () => {
+    if (prepared !== null) return prepared;
+    let baseUnread = false;
+    const started = (async () => {
       // the cross-lane lock + re-check: if the OTHER lane (the boot
       // backfill) already derived this session's prepared state and
       // nothing invalidated it, this lane reuses it — a fast exit, no
@@ -233,7 +235,12 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
       const isMainLoop = agentId === null;
       // a fork loop serves its base ahead of its own state (a pending base
       // is awaited, a resumed fork's restored from its descriptor)
-      const base = isMainLoop ? null : await forkBaseFor(key, storage);
+      const base = isMainLoop
+        ? null
+        : await forkBaseFor(key, storage).catch((err: unknown) => {
+            baseUnread = true;
+            throw err;
+          });
       const loaded = await loadStoreState(storage.mirror, storage.ledger, {
         sessionId,
         runAnchor: storage.runAnchor,
@@ -301,7 +308,13 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
       storage.sharedPrepared = { context: loaded.prepared, sessionId };
       return loaded.prepared;
     })();
-    return prepared;
+    prepared = started;
+    // a fork base that could not be read is no answer: the next pin reads it
+    // again (any other failed load stays until the store is re-prepared)
+    started.catch(() => {
+      if (baseUnread && prepared === started) prepared = null;
+    });
+    return started;
   };
 
   const reprepareStore = (): void => {
@@ -376,11 +389,13 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
   };
   /** The observation entries the session's other conversations persisted
    *  (the Observer imports them over the stretches it shares with them) —
-   *  none from before this conversation's own last plain rescan. */
+   *  none that this conversation's own last plain rescan voided. */
   const familyObservations = async (): Promise<FamilyObservations> => {
     const prepared = await preparedCtx();
-    const rescan = lastPlainRescanOf([prepared.recordsRef.flushed, storage.ledger.liveRecords()]);
-    return await familyObservationsOf(sessionId, key, storage.fs, rescan);
+    return await familyObservationsOf(sessionId, key, storage.fs, [
+      prepared.recordsRef.flushed,
+      storage.ledger.liveRecords(),
+    ]);
   };
   /** The session family's claims over the stretches it shares (no two
    *  members observe one stretch at once). */

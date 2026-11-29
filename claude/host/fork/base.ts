@@ -6,9 +6,11 @@
 // parent record that existed then. Records are cut by identity (a
 // per-producer high-water mark): the fold never drops a record, so a cut by
 // branch position would let the parent's later records in. The arrays are
-// frozen copies — later parent writes never reach a base. The descriptor in
-// the fork's directory is the base's durable definition; the in-memory base
-// is a cache of it.
+// frozen copies: the parent's later rows and records never enter a base. The
+// row objects themselves are shared with the parent's mirror (a rewind's
+// edge patch rewrites them in place — the pre-fork rows' edges stay as they
+// are). The descriptor in the fork's directory is the base's durable
+// definition; the in-memory base is a cache of it.
 
 import { log } from "../../core/src/log.js";
 import type { FsAdapter } from "../storage/fs-adapter.js";
@@ -278,11 +280,19 @@ export async function writeForkDescriptor(fs: FsAdapter, forkDir: string, base: 
 
 /** Read a fork's descriptor: null when absent or unparseable (logged); a
  *  present file that cannot be read rejects — a fork is never taken for a
- *  loop without one on a failed read. */
+ *  loop without one on a failed read. The file is read first: the storage
+ *  adapter answers a failed stat as a missing file, so a stat alone never
+ *  decides that the file is absent. */
 export async function readForkDescriptor(fs: FsAdapter, forkDir: string): Promise<ForkDescriptor | null> {
   const path = `${forkDir}/${FORK_BASE_FILENAME}`;
-  if ((await fs.stat(path)) === null) return null;
-  const descriptor = parseForkDescriptor(await fs.readText(path));
+  let text: string;
+  try {
+    text = await fs.readText(path);
+  } catch (err) {
+    if ((await fs.stat(path)) === null) return null;
+    throw err;
+  }
+  const descriptor = parseForkDescriptor(text);
   if (descriptor === null) log.warn(`fork: descriptor ${path} is unparseable — read as no descriptor`);
   return descriptor;
 }

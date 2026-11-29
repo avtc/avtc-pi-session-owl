@@ -189,9 +189,12 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
     await handoff("sess-r3", "fa");
     expect(peekSessionStorage(forkA)).toBeUndefined();
 
+    _resetForks(); // as after a restart: no fork point is known
     const restored = await forkBaseFor(forkB, filesOf(forkB));
     expect(served(restored)).toEqual(detected);
-    expect(forkStateOf(forkA)).toBeUndefined(); // an ancestor's restore registers nothing
+    expect(forkStateOf(forkA)).toBeUndefined(); // an ancestor's restore holds no state of its own …
+    // … but the family learns every fork point up the chain
+    expect([...forkPointsOf("sess-r3")].sort()).toEqual(["fa-2", "r0"]);
   });
 
   test("a parent fork in a later turn (its storage re-created, its context not loaded): the base keeps its earlier turns", async () => {
@@ -217,6 +220,21 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
     await handoff("sess-r12", "fd");
     await handoff("sess-r12", "fc");
     expect(served(await forkBaseFor(forkD, filesOf(forkD)))).toEqual(detected);
+  });
+
+  test("a parent fork the registry holds no answer for has its own base resolved before a grandchild's cut", async () => {
+    const forkP = await forkFamily("sess-r17", "fp");
+    await harness.dispatch("session.append", { ...row("fp-3", "assistant", [spawnBlock("toolu_fg")]), agentId: "fp" });
+    releaseFork(forkP); // as after a failed restore of it: no entry, no "no fork" answer
+    harness.setAgentRoster([
+      { id: "fp", type: "fork" },
+      { id: "fg", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("fg-1", "assistant", [spawnBlock("toolu_fg")]), agentId: "fg" });
+    await settle();
+    const baseG = readyBase(hostState.conversationKey("sess-r17", "fg"));
+    expect(baseG.rows.map((r) => r.uuid)).toEqual(["p0", "r0", "fp-1", "fp-2"]);
+    expect(baseG.records.some((r) => JSON.stringify(r.payload).includes("Build the demo"))).toBe(true);
   });
 
   test("a parent directory read that misses the fork point (a rewrite under it) is taken once more", async () => {
@@ -379,6 +397,27 @@ describe("fork restore — a release or a failed read never answers a fork as ba
     expect(served(await forkBaseFor(key, filesOf(key)))).toEqual(detected);
   });
 
+  test("a descriptor whose stat fails is still read: a failed stat is no proof the file is absent", async () => {
+    const key = await forkFamily("sess-r14", "fv");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fv" });
+    await handoff("sess-r14", "fv");
+    const files = filesOf(key);
+    const fs = files.fs;
+    // the storage adapter answers a failed stat (EBUSY, EPERM) as no file
+    const statBlind = {
+      ...files,
+      fs: {
+        readText: (path: string) => fs.readText(path),
+        writeText: (path: string, value: string) => fs.writeText(path, value),
+        listDir: (path: string) => fs.listDir(path),
+        stat: async (path: string) => (path.endsWith(FORK_BASE_FILENAME) ? null : await fs.stat(path)),
+      },
+    };
+    expect(served(await forkBaseFor(key, statBlind))).toEqual(detected);
+    expect(forkStateOf(key)).toMatchObject({ status: "ready", point: { basis: "descriptor" } });
+  });
+
   test("a failed read of the parent's state rejects and leaves no answer: the next resolution restores", async () => {
     const key = await forkFamily("sess-r11", "fz");
     const detected = served(readyBase(key));
@@ -419,6 +458,39 @@ describe("fork restore — through the register handlers", () => {
     await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fe" });
     const forkDir = hostState.sessionDirPath(configDir(), "sess-r6", "fe");
     expect(await dirText(forkDir)).not.toContain(O_INITIAL_PROMPT);
+  });
+
+  test("a pin whose base read failed is no answer: the loop's next pin reads the base again", async () => {
+    const key = await forkFamily("sess-r16", "ft");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "ft" });
+    await handoff("sess-r16", "ft");
+    const descriptorPath = `${hostState.sessionDirPath(configDir(), "sess-r16", "ft")}/${FORK_BASE_FILENAME}`;
+    harness.fsRefuse(descriptorPath); // present, but its reads fail
+    const binding = getBinding(key, "sess-r16", "ft");
+    await expect(binding.pinCore()).rejects.toThrow();
+    harness.fsRefuse(null);
+    await binding.pinCore();
+    expect(served(readyBase(key))).toEqual(detected);
+    expect(binding.graph()?.observations.get(O_INITIAL_PROMPT)?.summary).toBe("Build the demo");
+  });
+
+  test("a known fork's spawn row arriving again restores its base from the descriptor — never a later cut", async () => {
+    const key = await forkFamily("sess-r15", "fu");
+    const detected = served(readyBase(key));
+    const descriptorPath = `${hostState.sessionDirPath(configDir(), "sess-r15", "fu")}/${FORK_BASE_FILENAME}`;
+    const written = await harness.fsRead(descriptorPath);
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fu" });
+    await handoff("sess-r15", "fu");
+    // the loop's first conversation row after its handoff is its spawn row
+    await harness.dispatch("session.append", {
+      ...row("fu-1", "assistant", [spawnBlock("toolu_fu")]),
+      agentId: "fu",
+    });
+    await settle();
+    expect(forkStateOf(key)).toMatchObject({ status: "ready", point: { basis: "descriptor" } });
+    expect(served(readyBase(key))).toEqual(detected);
+    expect(await harness.fsRead(descriptorPath)).toBe(written);
   });
 
   test("while a fork's base is PENDING its boundaries capture nothing; once it settles they run", async () => {

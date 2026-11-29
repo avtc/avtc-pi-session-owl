@@ -62,8 +62,12 @@ export interface ImportPlan {
 const FIRST_GROUP = 0;
 const NEXT = 1;
 const NO_TOKENS = 0;
+const NONE = 0;
 /** The ledger kind of a `/owl:rescan` marker. */
 const RESCAN_KIND = "rescan";
+/** The separators of an entry's content key (never in a summary). */
+const FIELD_SEPARATOR = "\u0001";
+const RECORD_SEPARATOR = "\u0000";
 
 /**
  * The imports of a segment's render groups. From the first group on, an
@@ -173,7 +177,7 @@ async function ownRecordsOf(
 
 /** The latest plain rescan record among a conversation's records (a
  *  reuse-mode rescan keeps the observations). */
-export function lastPlainRescanOf(parts: Iterable<Iterable<LedgerRecord>>): LedgerRecord | null {
+function lastPlainRescanOf(parts: Iterable<Iterable<LedgerRecord>>): LedgerRecord | null {
   let last: LedgerRecord | null = null;
   for (const records of parts) {
     for (const record of records) {
@@ -199,34 +203,66 @@ function observationOf(record: LedgerRecord): FamilyObservation["entry"] | null 
   return { coversFromId, coversUpToId, records, tokenCount: payload.tokenCount ?? NO_TOKENS };
 }
 
+/** What an observation entry says, the same in each of its copies (an
+ *  import mints fresh ids): its range and its records' summaries and
+ *  sources. */
+function contentOf(entry: FamilyObservation["entry"]): string {
+  const records = (entry.records as ReadonlyArray<Partial<ImportedRecord> | null>).map((record) => {
+    const sources = Array.isArray(record?.sourceEntryIds) ? [...record.sourceEntryIds].sort() : [];
+    return `${String(record?.summary ?? "")}${FIELD_SEPARATOR}${sources.join(",")}`;
+  });
+  return [entry.coversFromId, entry.coversUpToId, ...records].join(RECORD_SEPARATOR);
+}
+
+/** Add what one conversation's last plain rescan voided — its entries up to
+ *  the rescan — to `voided`, by content. */
+function addVoided(parts: Iterable<Iterable<LedgerRecord>>, rescan: LedgerRecord | null, voided: Set<string>): void {
+  if (rescan === null) return;
+  for (const records of parts) {
+    for (const record of records) {
+      const entry = observationOf(record);
+      if (entry !== null && !after(record, rescan)) voided.add(contentOf(entry));
+    }
+  }
+}
+
 /**
  * The observation entries the session's other members persisted, by the
  * first entry each covers. A plain rescan voids what came before it: a
- * member's entries before its own last one, and every entry before the
- * importer's (`importerRescan` — the members may hold copies of the
- * importer's discarded observations). A member whose records cannot be read
- * is skipped (its stretches are then observed again).
+ * member's entries before its own last one, every entry before the
+ * importer's (`importer` — the importer's own records; the members may hold
+ * copies of its discarded observations), and any copy of an entry a rescan
+ * voided — a copy is written later than its original, so only its content
+ * tells it. A member whose records cannot be read is skipped (its stretches
+ * are then observed again).
  */
 export async function familyObservationsOf(
   sessionId: string,
   selfKey: string,
   fs: FsAdapter,
-  importerRescan: LedgerRecord | null,
+  importer: readonly (readonly LedgerRecord[])[],
 ): Promise<FamilyObservations> {
-  const byFirst = new Map<string, FamilyObservation[]>();
+  const importerRescan = lastPlainRescanOf(importer);
+  const voided = new Set<string>();
+  addVoided(importer, importerRescan, voided);
+  const members: Array<{ key: string; parts: readonly (readonly LedgerRecord[])[]; rescan: LedgerRecord | null }> = [];
   for (const key of membersOf(sessionId, selfKey)) {
-    let parts: readonly (readonly LedgerRecord[])[];
     try {
-      parts = await ownRecordsOf(key, sessionId, fs);
+      const parts = await ownRecordsOf(key, sessionId, fs);
+      const rescan = lastPlainRescanOf(parts);
+      addVoided(parts, rescan, voided);
+      members.push({ key, parts, rescan });
     } catch (err) {
       log.warn(`fork reuse: the observations of ${key} could not be read: ${errDetail(err)}`);
-      continue;
     }
-    const memberRescan = lastPlainRescanOf(parts);
+  }
+  const byFirst = new Map<string, FamilyObservation[]>();
+  for (const { key, parts, rescan } of members) {
     for (const records of parts) {
       for (const record of records) {
         const entry = observationOf(record);
-        if (entry === null || !after(record, memberRescan) || !after(record, importerRescan)) continue;
+        if (entry === null || !after(record, rescan) || !after(record, importerRescan)) continue;
+        if (voided.size > NONE && voided.has(contentOf(entry))) continue;
         const list = byFirst.get(entry.coversFromId) ?? [];
         list.push({ from: key, entry, ts: record.ts });
         byFirst.set(entry.coversFromId, list);
