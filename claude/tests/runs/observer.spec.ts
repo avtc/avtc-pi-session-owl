@@ -12,7 +12,8 @@ import { buildChunks } from "../../core/src/format/chunk.js";
 import { clearDetailsCache } from "../../core/src/format/details.js";
 import { resetForNewSession } from "../../core/src/store/graph-store.js";
 import { _resetCoreInstances } from "../../host/core-instances.js";
-import type { FamilyObservations } from "../../host/fork/reuse.js";
+import { familyClaimsFor } from "../../host/fork/claims.js";
+import type { FamilyObservation, FamilyObservations } from "../../host/fork/reuse.js";
 import { planObserverChunkCount, runObserver } from "../../host/runs/observer.js";
 import { NO_OP_WIDGET, type StageWidget } from "../../host/runs/seams.js";
 import { StageModelError } from "../../host/runs/stage-errors.js";
@@ -23,6 +24,7 @@ import {
   type Behavior,
   branchCustoms,
   entries,
+  type FakeRunner,
   makeMemoryDumpFs,
   makeRunner,
   mem,
@@ -1135,5 +1137,261 @@ describe("runObserver — the family's observations of a shared stretch", () => 
       ["t1", "t2"],
       ["p3", "p3"],
     ]);
+  });
+});
+
+describe("runObserver — claims over a shared stretch", () => {
+  // one chunk per segment: the shared t1..t2, then the member's own entry
+  const WHOLE = { ...SETTINGS, observerThresholdTokens: 100_000 };
+  const SHARED = new Set(["t2"]);
+  const OBSERVATION = "session-owl.observation";
+  const shared = () => [msgEntry("t1", `shared ${PAD}`, "user"), msgEntry("t2", `shared ${PAD}`, "user")];
+  const gapWith = (...own: string[]) => [...shared(), ...own.map((id) => msgEntry(id, `own ${PAD}`, "user"))];
+  type Coverage = Array<{ coversFromId: string; coversUpToId: string; records: Array<{ summary: string }> }>;
+  const coverageOf = (rig: Rig) => branchCustoms(rig, OBSERVATION) as unknown as Coverage;
+  const rangesOf = (rig: Rig) => coverageOf(rig).map((c) => [c.coversFromId, c.coversUpToId]);
+  /** What a member persisted, as the family read hands it to the others. */
+  const familyOf = (rig: Rig, from: string) => async (): Promise<FamilyObservations> => {
+    const byFirst = new Map<string, FamilyObservation[]>();
+    for (const entry of coverageOf(rig) as never[]) {
+      const first = (entry as { coversFromId: string }).coversFromId;
+      byFirst.set(first, [...(byFirst.get(first) ?? []), { from, entry }]);
+    }
+    return byFirst;
+  };
+  const ticks = () => new Promise((resolve) => setTimeout(resolve, 20));
+  function opener() {
+    const box = { open: () => {} };
+    const opened = new Promise<void>((resolve) => {
+      box.open = resolve;
+    });
+    return { opened, open: () => box.open() };
+  }
+  /** A model call that waits until `gate` opens (signalling `entered` first),
+   *  then records `id`. */
+  const gated =
+    (entered: { open: () => void }, gate: Promise<void>, id: string | null): Behavior =>
+    async (input, agentId) => {
+      entered.open();
+      await gate;
+      return id === null ? {} : recordsIds([id])(input, agentId);
+    };
+
+  function observeAs(
+    rig: Rig,
+    key: string,
+    sessionId: string,
+    unobserved: SessionEntry[],
+    splitAfter: ReadonlySet<string>,
+    fx: FakeRunner,
+    family: () => Promise<FamilyObservations>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return runObserver({
+      core: rig.core,
+      store: rig.store,
+      settings: WHOLE,
+      unobserved,
+      splitAfter,
+      familyObservations: family,
+      familyClaims: familyClaimsFor(sessionId, key),
+      signal,
+      widget: NO_OP_WIDGET,
+      runStageFn: fx.runner,
+    });
+  }
+
+  test("a member reaching a stretch another member observes waits out its claim, then imports it — one model call for the stretch", async () => {
+    const sessionId = "claims-wait";
+    const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
+    const inCall = opener();
+    const gate = opener();
+    let forkSettled = false;
+    let forkSettledDuringMainOwn = false;
+    const mainFx = makeRunner(
+      [
+        gated(inCall, gate.opened, "t1"),
+        async (input, agentId) => {
+          await ticks();
+          forkSettledDuringMainOwn = forkSettled;
+          return recordsIds(["m3"])(input, agentId);
+        },
+      ],
+      true,
+      "main",
+    );
+    const forkFx = makeRunner([recordsIds(["f3"])], true, "fork");
+    const live = new AbortController().signal;
+    const mainRun = observeAs(main, "main", sessionId, gapWith("m3"), SHARED, mainFx, familyOf(fork, "fork"), live);
+    await inCall.opened;
+    const forkRun = observeAs(
+      fork,
+      "fork",
+      sessionId,
+      gapWith("f3"),
+      SHARED,
+      forkFx,
+      familyOf(main, "main"),
+      live,
+    ).then(() => {
+      forkSettled = true;
+    });
+    await ticks();
+    expect(forkFx.calls).toHaveLength(0); // the fork waits: its shared chunk is not sent
+    gate.open();
+    await Promise.all([mainRun, forkRun]);
+    expect(mainFx.calls).toHaveLength(2);
+    expect(forkFx.calls).toHaveLength(1);
+    expect(JSON.stringify(forkFx.calls[0]?.messages)).not.toContain("shared");
+    expect(rangesOf(fork)).toEqual([
+      ["t1", "t2"],
+      ["f3", "f3"],
+    ]);
+    expect(coverageOf(fork)[0]?.records.map((r) => r.summary)).toEqual(["obs of t1"]);
+    // the claim ended with its stretch: the fork finished while main still
+    // observed its own entry
+    expect(forkSettledDuringMainOwn).toBe(true);
+  });
+
+  test("a claimant aborted mid-stretch leaves the stretch to the waiter, which observes it itself", async () => {
+    const sessionId = "claims-abort";
+    const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
+    const inCall = opener();
+    const gate = opener();
+    const mainCtl = new AbortController();
+    const mainFx = makeRunner([gated(inCall, gate.opened, null)], true, "main");
+    const forkFx = makeRunner([recordsIds(["t1"]), recordsIds(["f3"])], true, "fork");
+    const mainRun = observeAs(
+      main,
+      "main",
+      sessionId,
+      gapWith("m3"),
+      SHARED,
+      mainFx,
+      familyOf(fork, "fork"),
+      mainCtl.signal,
+    );
+    await inCall.opened;
+    const forkRun = observeAs(
+      fork,
+      "fork",
+      sessionId,
+      gapWith("f3"),
+      SHARED,
+      forkFx,
+      familyOf(main, "main"),
+      new AbortController().signal,
+    );
+    await ticks();
+    expect(forkFx.calls).toHaveLength(0);
+    mainCtl.abort();
+    gate.open();
+    await Promise.all([mainRun, forkRun]);
+    expect(rangesOf(main)).toEqual([]);
+    expect(forkFx.calls).toHaveLength(2);
+    expect(rangesOf(fork)).toEqual([
+      ["t1", "t2"],
+      ["f3", "f3"],
+    ]);
+    expect(coverageOf(fork)[0]?.records.map((r) => r.summary)).toEqual(["obs of t1"]);
+  });
+
+  test("a waiter aborted while it waits returns at once, holding no claim; the claimant is unaffected", async () => {
+    const sessionId = "claims-waiter-abort";
+    const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const fork = await rigUp(`${sessionId}-fork`, gapWith("f3"), true);
+    const inCall = opener();
+    const gate = opener();
+    const forkCtl = new AbortController();
+    const mainFx = makeRunner([gated(inCall, gate.opened, "t1"), recordsIds(["m3"])], true, "main");
+    const forkFx = makeRunner([recordsIds(["t1"]), recordsIds(["f3"])], true, "fork");
+    const live = new AbortController().signal;
+    const mainRun = observeAs(main, "main", sessionId, gapWith("m3"), SHARED, mainFx, familyOf(fork, "fork"), live);
+    await inCall.opened;
+    const forkRun = observeAs(
+      fork,
+      "fork",
+      sessionId,
+      gapWith("f3"),
+      SHARED,
+      forkFx,
+      familyOf(main, "main"),
+      forkCtl.signal,
+    );
+    await ticks();
+    forkCtl.abort();
+    await forkRun; // settles while main still holds its claim
+    expect(forkFx.calls).toHaveLength(0);
+    expect(rangesOf(fork)).toEqual([]);
+    const probe = familyClaimsFor(sessionId, "probe");
+    expect(probe.heldElsewhere(["t1", "t2"])?.key).toBe("main");
+    gate.open();
+    await mainRun;
+    expect(probe.heldElsewhere(["t1", "t2", "m3", "f3"])).toBeNull();
+    expect(rangesOf(main)).toEqual([
+      ["t1", "t2"],
+      ["m3", "m3"],
+    ]);
+  });
+
+  test("a stretch another member released since the family was read is read again before it is observed", async () => {
+    // the fork's gap starts with a stretch of its own family (s1, shared with
+    // a grandchild); main observes t1..t2 meanwhile and releases it
+    const sessionId = "claims-reread";
+    const forkGap = [msgEntry("s1", `earlier ${PAD}`, "user"), ...gapWith("f3")];
+    const main = await rigUp(`${sessionId}-main`, gapWith("m3"), true);
+    const fork = await rigUp(`${sessionId}-fork`, forkGap, true);
+    const inCall = opener();
+    const gate = opener();
+    const forkFx = makeRunner([gated(inCall, gate.opened, "s1"), recordsIds(["f3"])], true, "fork");
+    const mainFx = makeRunner([recordsIds(["t1"]), recordsIds(["m3"])], true, "main");
+    const live = new AbortController().signal;
+    const forkRun = observeAs(
+      fork,
+      "fork",
+      sessionId,
+      forkGap,
+      new Set(["s1", "t2"]),
+      forkFx,
+      familyOf(main, "main"),
+      live,
+    );
+    await inCall.opened;
+    await observeAs(main, "main", sessionId, gapWith("m3"), SHARED, mainFx, familyOf(fork, "fork"), live);
+    gate.open();
+    await forkRun;
+    expect(forkFx.calls).toHaveLength(2); // its own two chunks — the shared stretch is main's
+    expect(rangesOf(fork)).toEqual([
+      ["s1", "s1"],
+      ["t1", "t2"],
+      ["f3", "f3"],
+    ]);
+    expect(coverageOf(fork)[1]?.records.map((r) => r.summary)).toEqual(["obs of t1"]);
+  });
+
+  test("a conversation's own stretch never claims and never waits", async () => {
+    const sessionId = "claims-own";
+    const own = [msgEntry("p3", `own ${PAD}`, "user"), msgEntry("p4", `own ${PAD}`, "user")];
+    const rig = await rigUp(`${sessionId}-main`, own, true);
+    const release = familyClaimsFor(sessionId, "other").claim(["p3"]);
+    const probe = familyClaimsFor(sessionId, "probe");
+    let claimedDuringCall: string | null = "unset";
+    const fx = makeRunner(
+      [
+        async (input, agentId) => {
+          claimedDuringCall = probe.heldElsewhere(["p4"])?.key ?? null;
+          return recordsIds(["p3"])(input, agentId);
+        },
+      ],
+      true,
+      "own",
+    );
+    await observeAs(rig, "main", sessionId, own, new Set(), fx, async () => new Map(), new AbortController().signal);
+    release();
+    expect(fx.calls).toHaveLength(1);
+    expect(claimedDuringCall).toBeNull();
+    expect(rangesOf(rig)).toEqual([["p3", "p4"]]);
   });
 });

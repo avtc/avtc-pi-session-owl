@@ -28,7 +28,10 @@
 // is the caller-injected isEnabled (re-read after every block). A stretch the
 // conversation shares with its session family first imports the whole
 // observation entries a family member already persisted there — no model
-// call, persisted exactly as an observed chunk's entry.
+// call, persisted exactly as an observed chunk's entry. Two members never
+// observe one shared stretch at once: a run claims the stretch's entries while
+// it observes them, and a member reaching claimed entries waits for the
+// release, then imports what the claimant persisted.
 
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { SessionOwlConfig } from "../../core/src/config/schema.js";
@@ -73,6 +76,7 @@ import {
   type StageDumpLocation,
   stageDumpHeader,
 } from "../dumps/module.js";
+import { type FamilyClaims, settledOrAborted } from "../fork/claims.js";
 import { type FamilyObservations, NO_FAMILY_OBSERVATIONS, type PlannedImport, planImports } from "../fork/reuse.js";
 import { endsAtFork, segmentsAfter } from "../fork/segments.js";
 import { errDetail, sayError } from "../log/err-detail.js";
@@ -295,11 +299,20 @@ function observerChunkOptions(settings: SessionOwlConfig): ChunkOptions {
   };
 }
 
+/** Where a unit lies: its fork-point segment, and whether the conversation
+ *  shares that segment with its family. */
+interface UnitPlace {
+  readonly segment: number;
+  readonly shared: boolean;
+}
+
 /** One step of a run: a family member's entry to import, or a chunk to
  *  observe. */
-type RunUnit =
-  | { readonly kind: "import"; readonly planned: PlannedImport }
-  | { readonly kind: "observe"; readonly chunk: RenderedChunk };
+type RunUnit = UnitPlace &
+  (
+    | { readonly kind: "import"; readonly planned: PlannedImport }
+    | { readonly kind: "observe"; readonly chunk: RenderedChunk }
+  );
 
 /** The range one persisted observation entry covers. */
 type CoveredRange = Pick<RenderedChunk, "firstEntryId" | "lastEntryId">;
@@ -317,16 +330,41 @@ function observerUnitsOf(
   family: FamilyObservations,
 ): RunUnit[] {
   const options = observerChunkOptions(settings);
-  return segmentsAfter(unobserved, splitAfter).flatMap((segment): RunUnit[] => {
-    const observable = segment.filter(notOwnSyntheticRow);
-    const plan = endsAtFork(segment, splitAfter)
-      ? segmentImports(observable, family, options)
-      : { imports: [], rest: observable };
-    return [
-      ...plan.imports.map((planned) => ({ kind: "import", planned }) as const),
-      ...buildChunks(plan.rest, options).map((chunk) => ({ kind: "observe", chunk }) as const),
-    ];
-  });
+  return segmentsAfter(unobserved, splitAfter).flatMap((segment, index) =>
+    segmentUnits(
+      segment.filter(notOwnSyntheticRow),
+      { segment: index, shared: endsAtFork(segment, splitAfter) },
+      family,
+      options,
+    ),
+  );
+}
+
+/** One segment's steps: a shared segment's imports, then the chunks of what
+ *  is left. */
+function segmentUnits(
+  observable: SessionEntry[],
+  place: UnitPlace,
+  family: FamilyObservations,
+  options: ChunkOptions,
+): RunUnit[] {
+  const plan = place.shared ? segmentImports(observable, family, options) : { imports: [], rest: observable };
+  return [
+    ...plan.imports.map((planned): RunUnit => ({ ...place, kind: "import", planned })),
+    ...buildChunks(plan.rest, options).map((chunk): RunUnit => ({ ...place, kind: "observe", chunk })),
+  ];
+}
+
+/** The index just past the run of units of `segment` starting at `from`. */
+function segmentEnd(units: readonly RunUnit[], from: number, segment: number): number {
+  let end = from;
+  while (end < units.length && units[end]?.segment === segment) end += 1;
+  return end;
+}
+
+/** The entry ids the chunks of `units` observe. */
+function observedIdsOf(units: readonly RunUnit[]): Set<string> {
+  return new Set(units.flatMap((unit) => (unit.kind === "observe" ? [...unit.chunk.allowedIds] : [])));
 }
 
 /** A shared segment's imports and the entries left to observe after them. */
@@ -394,6 +432,12 @@ export interface ObserverRunInput {
    *  per run that has a shared segment, which then imports the whole entries
    *  it can before observing the rest (default: nothing is imported). */
   familyObservations?: () => Promise<FamilyObservations>;
+  /** The family's claims: the run claims a shared segment's entries while it
+   *  observes them, and first waits out another member's claim over them —
+   *  re-reading the family after any member releases one — so it imports
+   *  that member's results instead of observing them again (default: no
+   *  claims, no waits). */
+  familyClaims?: FamilyClaims;
   /** Abort signal (the caller's per-run controller). */
   signal: AbortSignal;
   /** The widget controller (opens the observe stage + drives the batch). */
@@ -492,6 +536,9 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
   // discriminator; owl authored both texts).
   const observable = input.unobserved.filter(notOwnSyntheticRow);
   const splitAfter = input.splitAfter ?? NO_SPLIT;
+  const claims = input.familyClaims;
+  // the family read reflects every claim released before it starts
+  let familyReadAt = claims?.othersReleased() ?? NONE;
   const family = await familyFor(input, splitAfter);
   if (input.signal.aborted) return;
   const units = observerUnitsOf(input.unobserved, input.settings, splitAfter, family);
@@ -505,9 +552,9 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
   const localResolver: EntryResolver = (ids) =>
     ids.map((id) => entryById.get(id)).filter((entry): entry is SessionEntry => entry !== undefined);
 
-  const totalChunks = units.length;
+  let totalChunks = units.length;
   const batchOffset = input.batchWindow?.offset ?? 0;
-  const batchTotal = input.batchWindow?.total ?? totalChunks;
+  let batchTotal = input.batchWindow?.total ?? totalChunks;
   let stageOpened = false;
   let done = 0;
   let totalRecords = 0;
@@ -556,6 +603,64 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     }
     return true;
   };
+  /** Re-plan the rest of the segment starting at `index` against a fresh
+   *  family read (another member may have persisted it meanwhile). */
+  const replanSegment = (index: number, fresh: FamilyObservations): void => {
+    const unit = units[index];
+    if (unit === undefined) return;
+    const end = segmentEnd(units, index, unit.segment);
+    const restIds = observedIdsOf(units.slice(index, end));
+    const rest = observable.filter((entry) => restIds.has(entry.id));
+    const replanned = segmentUnits(
+      rest,
+      { segment: unit.segment, shared: unit.shared },
+      fresh,
+      observerChunkOptions(input.settings),
+    );
+    units.splice(index, end - index, ...replanned);
+    totalChunks = units.length;
+    if (input.batchWindow === undefined) batchTotal = totalChunks;
+    input.widget.setBatch(batchOffset + done, batchTotal);
+    logImports(replanned);
+  };
+  // the claim this run holds over its current shared segment
+  let held: { readonly segment: number; readonly release: () => void } | null = null;
+  const releaseHeld = (): void => {
+    held?.release();
+    held = null;
+  };
+  /**
+   * Make the unit at `index` ready to run. A claim ends with its segment. A
+   * shared segment's first chunk to observe first takes in what the other
+   * members released since the family was last read (re-planning the rest),
+   * waits out another member's in-flight claim over the rest — holding no
+   * claim itself — and then claims the rest. False when the run was aborted.
+   */
+  const gateUnit = async (index: number): Promise<boolean> => {
+    for (;;) {
+      const unit = units[index];
+      if (unit === undefined) return true;
+      if (held !== null && held.segment !== unit.segment) releaseHeld();
+      if (claims === undefined || held !== null || unit.kind !== "observe" || !unit.shared) return true;
+      const released = claims.othersReleased();
+      if (released !== familyReadAt) {
+        familyReadAt = released;
+        const fresh = await familyFor(input, splitAfter);
+        if (input.signal.aborted) return false;
+        replanSegment(index, fresh);
+        continue;
+      }
+      const restIds = observedIdsOf(units.slice(index, segmentEnd(units, index, unit.segment)));
+      const holder = claims.heldElsewhere(restIds);
+      if (holder === null) {
+        held = { segment: unit.segment, release: claims.claim(restIds) };
+        return true;
+      }
+      runsLog(`observer: waits for ${holder.key} — it is observing a stretch this conversation shares`);
+      await settledOrAborted(holder, input.signal);
+      if (input.signal.aborted) return false;
+    }
+  };
   const ledger = makeLedgerHook(WIDGET_STAGE);
   const dumpHandle =
     input.dumps !== undefined && input.dumps !== null && input.settings.debugDumpLimit > 0
@@ -567,7 +672,6 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     input.widget.startStage(WIDGET_STAGE, { batch: { done: batchOffset, total: batchTotal } });
     stageOpened = true;
     for (let chunkIndex = 0; chunkIndex < units.length; chunkIndex += 1) {
-      const unit = units[chunkIndex];
       if (input.signal.aborted) return;
       // live master switch: disabling mid-run stops at the next chunk
       // boundary — completed chunks are durable, the tail re-observes later.
@@ -575,6 +679,9 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
         runsLog(`observer: stopping: session-owl disabled (after ${done}/${totalChunks} chunks)`);
         return;
       }
+      if (!(await gateUnit(chunkIndex))) return;
+      const unit = units[chunkIndex];
+      if (unit === undefined) break;
       // a family member's entry over a shared stretch: written as this
       // Observer would have written it, no model call
       if (unit.kind === "import") {
@@ -774,6 +881,9 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
     runsLog("observer run failed", cause);
     throw cause;
   } finally {
+    // the last segment's claim (also on the abort/error exit: a waiter then
+    // observes the leftovers itself)
+    releaseHeld();
     // boundary: drain a partial unit (records persisted since the last
     // checkpoint — also covers the abort/error exit)
     if (chunksSinceFlush > 0 && input.flushLedger !== undefined) {

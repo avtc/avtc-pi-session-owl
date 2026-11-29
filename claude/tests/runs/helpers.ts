@@ -74,7 +74,9 @@ export interface FakeRunner {
   runner: (input: EngineStageRunInput) => Promise<StageRunResultLike>;
 }
 
-export function makeRunner(script: Behavior[], endlessOk = true): FakeRunner {
+/** `agentPrefix` names the spawned agents (`<prefix>-<n>`): runners of
+ *  concurrent runs need distinct prefixes. */
+export function makeRunner(script: Behavior[], endlessOk = true, agentPrefix = "ag"): FakeRunner {
   const calls: EngineStageRunInput[] = [];
   const agents: StageRunState[] = [];
   let n = 0;
@@ -84,7 +86,7 @@ export function makeRunner(script: Behavior[], endlessOk = true): FakeRunner {
     runner: async (input) => {
       calls.push(input);
       n += 1;
-      const agentId = `ag-${n}`;
+      const agentId = `${agentPrefix}-${n}`;
       agents.push(
         createStageRun(agentId, input.stage, {
           maxTokens: input.maxTokens,

@@ -63,6 +63,7 @@ import { type CoreHandle, getCore } from "../core-instances.js";
 import type { StageDumpLocation } from "../dumps/module.js";
 import * as bridge from "../engine-bridge.js";
 import { partsDirOf } from "../fork/base.js";
+import { familyClaimsFor } from "../fork/claims.js";
 import { forkBaseFor, forkPointsOf } from "../fork/registry.js";
 import { type FamilyObservations, familyObservationsOf } from "../fork/reuse.js";
 import { splitAfterIds } from "../fork/segments.js";
@@ -385,6 +386,9 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
   /** The observation entries the session's other conversations persisted
    *  (the Observer imports them over the stretches it shares with them). */
   const familyObservations = (): Promise<FamilyObservations> => familyObservationsOf(sessionId, key, storage.fs);
+  /** The session family's claims over the stretches it shares (no two
+   *  members observe one stretch at once). */
+  const familyClaims = familyClaimsFor(sessionId, key);
 
   let pinnedGraph: GraphShape = new SessionOwlGraph({
     nodes: new Map(),
@@ -583,6 +587,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
         unobserved: unobserved ?? [],
         splitAfter: observerSplitAfter(unobserved ?? []),
         familyObservations,
+        familyClaims,
         signal,
         maybeBuild,
         widget,
@@ -704,6 +709,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
             unobserved,
             splitAfter: observerSplitAfter(unobserved),
             familyObservations,
+            familyClaims,
             signal,
             widget,
             notify,
