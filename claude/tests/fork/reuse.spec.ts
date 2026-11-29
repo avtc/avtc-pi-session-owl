@@ -249,6 +249,29 @@ describe("fork reuse — the family's persisted entries", () => {
     expect([...family.keys()]).toEqual(["y3"]);
   });
 
+  test("a member's own rescan voids the copies another member holds of what it discarded", async () => {
+    const forkA = await forkFamily("sess-u7", "fa");
+    await harness.dispatch("session.append", row("a3", "assistant", [spawnBlock("toolu_fb")]));
+    harness.setAgentRoster([
+      { id: "fa", type: "fork" },
+      { id: "fb", type: "fork" },
+    ]);
+    await harness.dispatch("session.append", { ...row("fb-1", "assistant", [spawnBlock("toolu_fb")]), agentId: "fb" });
+    await settle();
+    const forkB = hostState.conversationKey("sess-u7", "fb");
+    expect([...forkKeysOf("sess-u7")].sort()).toEqual([forkA, forkB].sort());
+    const a = getSessionStorage(forkA, "sess-u7", "fa");
+    a.ledger.append("observation", payload("x1", "x2"), "fa-1"); // fork A's, then discarded
+    await later();
+    a.ledger.append("rescan", { at: "2026-11-29T00:00:00.000Z" }, "fa-1");
+    await later();
+    // fork B's copy of it, written after fork A's rescan
+    const b = getSessionStorage(forkB, "sess-u7", "fb");
+    b.ledger.append("observation", { ...payload("x1", "x2"), records: [record("c9", ["x1"])] }, "fb-1");
+    const family = await familyObservationsOf("sess-u7", "sess-u7", fsOf("sess-u7"), []);
+    expect(family.has("x1")).toBe(false);
+  });
+
   test("a copy of an entry a rescan voided stays void, however late it was written", async () => {
     const forkKey = await forkFamily("sess-u6", "fz");
     const main = peekSessionStorage("sess-u6");

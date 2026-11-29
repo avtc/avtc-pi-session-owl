@@ -92,6 +92,12 @@ export function familyClaimsFor(sessionId: string, key: string): FamilyClaims {
   };
 }
 
+/** Forget every session's claims (session end). A run still holding a claim
+ *  releases it into its own session's set — its waiters still wake. */
+export function releaseAllClaims(): void {
+  sessions.clear();
+}
+
 /** Resolve when `holder` settles or `signal` aborts, whichever comes first. */
 export function settledOrAborted(holder: ClaimHolder, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();

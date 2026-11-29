@@ -87,6 +87,8 @@ export interface ForkDetectDeps {
 
 /** The timer-lane re-reads of a PENDING fork's reference line. */
 export const FORK_REF_RETRY_MS: readonly number[] = [250, 500, 1000, 2000, 4000];
+/** The timer-lane re-writes of a descriptor whose write failed. */
+export const DESCRIPTOR_WRITE_RETRY_MS: readonly number[] = [250, 1000, 4000];
 const FIRST_RETRY = 0;
 
 /** The producer id of the read-only writers a cold restore loads an
@@ -100,7 +102,7 @@ const gates = new Map<string, Promise<void>>();
 /** Loops whose directory holds no descriptor (no fork) — until their handoff. */
 const notForks = new Set<string>();
 /** A restore in flight per fork (concurrent callers share it). */
-const restores = new Map<string, Promise<ForkBase | null | typeof RELEASED>>();
+const restores = new Map<string, Promise<Restore>>();
 /** Callers waiting for a fork's entry to change. */
 const waiters = new Map<string, Array<() => void>>();
 /** Per fork: how often its entry was released. A resolution a release
@@ -111,6 +113,9 @@ const releases = new Map<string, number>();
 let sessionEnds = 0;
 const RELEASED = Symbol("released");
 type Resolution = ForkBase | null | typeof RELEASED;
+/** A restore that found a detection's entry once it had read the descriptor. */
+const DETECTED = Symbol("detected");
+type Restore = Resolution | typeof DETECTED;
 
 interface Epoch {
   sessionEnds: number;
@@ -212,10 +217,23 @@ function ready(key: string, toolUseId: string, point: ForkPoint, base: ForkBase,
   const next: ForkState = { status: "ready", toolUseId, point, base };
   setState(key, next);
   log.info(`fork: base ready key=${key} rows=${base.rows.length} records=${base.records.length}`);
-  void deps.persist(base).catch((err: unknown) => {
-    log.warn(`fork: base descriptor write failed key=${key}: ${errDetail(err)}`);
-  });
+  persistDescriptor(key, base, deps, sessionEnds, FIRST_RETRY);
   return next;
+}
+
+/** Write a ready base's descriptor; a failed write is made again on the
+ *  timer lane (a handoff meanwhile changes nothing — a resumed loop needs
+ *  it), until the session ends or the re-writes run out. */
+function persistDescriptor(key: string, base: ForkBase, deps: ForkDetectDeps, session: number, attempt: number): void {
+  void deps.persist(base).catch((err: unknown) => {
+    const delay = DESCRIPTOR_WRITE_RETRY_MS[attempt];
+    if (delay === undefined || sessionEnds !== session) {
+      log.warn(`fork: base descriptor write failed key=${key}: ${errDetail(err)}`);
+      return;
+    }
+    log.info(`fork: base descriptor write failed key=${key} (${errDetail(err)}) — written again in ${delay} ms`);
+    deps.after(delay, () => persistDescriptor(key, base, deps, session, attempt + 1));
+  });
 }
 
 /** A fork point is known: cut the parent's state at it. */
@@ -280,14 +298,34 @@ async function holdsDescriptor(files: ForkStoreFiles): Promise<boolean> {
   }
 }
 
+/** How long a known fork's row waits for its base's restore (the row then
+ *  bridges to the fork point); a slower restore goes on behind it, and the
+ *  loop's loads wait for it as for any restore. */
+const KNOWN_RESTORE_WAIT_MS = 1000;
+
 /** A spawn row of a fork whose descriptor is already written (the row
  *  arrived again after the loop's handoff): its base is restored from the
- *  descriptor — a cut now would take in what the parent did since. */
-async function restoreKnown(key: string, pending: ForkState, files: ForkStoreFiles): Promise<ForkState> {
+ *  descriptor — a cut now would take in what the parent did since. A release
+ *  overtaking the restore ends it. */
+async function restoreKnown(
+  key: string,
+  pending: ForkState,
+  files: ForkStoreFiles,
+  after: ForkDetectDeps["after"],
+): Promise<ForkState> {
   log.info(`fork: key=${key} holds a descriptor already — its base is restored from it`);
   forks.delete(key);
+  const restoring = resolveOnce(key, files).then(
+    () => undefined,
+    (err: unknown) => {
+      log.warn(`fork: restore failed key=${key}: ${errDetail(err)}`);
+    },
+  );
   wake(key);
-  await forkBaseFor(key, files);
+  await new Promise<void>((resolve) => {
+    after(KNOWN_RESTORE_WAIT_MS, resolve);
+    void restoring.then(resolve);
+  });
   return forks.get(key) ?? pending;
 }
 
@@ -307,7 +345,7 @@ export function detectFork(key: string, toolUseId: string, deps: ForkDetectDeps)
     try {
       if (deps.files !== undefined && (await holdsDescriptor(deps.files))) {
         if (forks.get(key) !== pending) return forks.get(key) ?? pending;
-        return await restoreKnown(key, pending, deps.files);
+        return await restoreKnown(key, pending, deps.files, deps.after);
       }
       const ref = await readRef(deps);
       if (forks.get(key) !== pending) return forks.get(key) ?? pending; // released meanwhile
@@ -458,31 +496,38 @@ export function prefetchForkBase(key: string, files: ForkStoreFiles): void {
   });
 }
 
-/** One resolution of a loop's base (RELEASED when a release overtook it). */
+/** One resolution of a loop's base (RELEASED when a release overtook it). A
+ *  detection that lands while a restore reads the descriptor is resolved
+ *  against once the restore has let go — never from inside it (a resolution
+ *  that joined the restore it runs in would wait on itself). */
 async function resolveOnce(key: string, files: ForkStoreFiles): Promise<Resolution> {
   const epoch = epochOf(key);
-  let state = forks.get(key);
-  while (state?.status === "pending") {
-    await changeOf(key);
+  for (;;) {
+    let state = forks.get(key);
+    while (state?.status === "pending") {
+      await changeOf(key);
+      const overtaken = overtakenSince(key, epoch);
+      if (overtaken !== undefined) return overtaken;
+      state = forks.get(key);
+    }
+    if (state?.status === "ready") return state.base;
+    if (state?.status === "unavailable" || notForks.has(key)) return null;
+    let run = restores.get(key);
+    if (run === undefined) {
+      const started = restore(key, files, epoch);
+      const forget = (): void => {
+        if (restores.get(key) === started) restores.delete(key);
+      };
+      started.then(forget, forget);
+      restores.set(key, started);
+      run = started;
+    }
+    const resolved = await run;
+    if (resolved === RELEASED) return RELEASED;
     const overtaken = overtakenSince(key, epoch);
     if (overtaken !== undefined) return overtaken;
-    state = forks.get(key);
+    if (resolved !== DETECTED) return resolved;
   }
-  if (state?.status === "ready") return state.base;
-  if (state?.status === "unavailable" || notForks.has(key)) return null;
-  let run = restores.get(key);
-  if (run === undefined) {
-    const started = restore(key, files, epoch);
-    const forget = (): void => {
-      if (restores.get(key) === started) restores.delete(key);
-    };
-    started.then(forget, forget);
-    restores.set(key, started);
-    run = started;
-  }
-  const resolved = await run;
-  if (resolved === RELEASED) return RELEASED;
-  return overtakenSince(key, epoch) ?? resolved;
 }
 
 type Restored = { base: ForkBase; from: "memory" | "directory" } | { base: null; reason: string };
@@ -502,11 +547,11 @@ function pointOfDescriptor(descriptor: ForkDescriptor): ForkPoint {
 /** Read a loop's descriptor; a fork's base is then restored (PENDING
  *  meanwhile), a loop without one is remembered as no fork. A release
  *  meanwhile installs nothing; a failed read drops the PENDING entry. */
-async function restore(key: string, files: ForkStoreFiles, epoch: Epoch): Promise<Resolution> {
+async function restore(key: string, files: ForkStoreFiles, epoch: Epoch): Promise<Restore> {
   const descriptor = await readForkDescriptor(files.fs, files.dir);
   const overtaken = overtakenSince(key, epoch);
   if (overtaken !== undefined) return overtaken;
-  if (forks.has(key)) return await resolveOnce(key, files); // detected meanwhile
+  if (forks.has(key)) return DETECTED; // the caller resolves against the detection
   if (descriptor === null) {
     notForks.add(key);
     return null;

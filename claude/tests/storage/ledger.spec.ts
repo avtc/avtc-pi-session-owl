@@ -416,3 +416,33 @@ describe("ledger — over-cap batches signal the heal seam", () => {
     expect(fold.stoppedEarly).toBe(true);
   });
 });
+
+describe("ledger — a batch read that fails once", () => {
+  test("is read once more: a transient failure (a sync client holding the file) loses no record", async () => {
+    const dir = `${DIR}-transient`;
+    const mem2 = createMemoryFs();
+    const line = JSON.stringify({
+      producerId: "p-tr",
+      seq: 1,
+      ts: 1000,
+      marker: "m1",
+      at: "m1",
+      kind: "usage",
+      payload: {},
+    });
+    await mem2.adapter.writeText(`${dir}/ledger-tr1000001.jsonl`, `${line}\n`);
+    const inner = mem2.adapter.readText.bind(mem2.adapter);
+    let failed = false;
+    const flaky = {
+      ...mem2.adapter,
+      readText: (path: string) => {
+        if (!/tr1000001/.test(path) || failed) return inner(path);
+        failed = true;
+        return Promise.reject(new Error("EBUSY: resource busy"));
+      },
+    };
+    const fold = await foldLedger(flaky as typeof mem2.adapter, dir);
+    expect(fold.unreadableFiles).toEqual([]);
+    expect(fold.records.map((r) => r.producerId)).toEqual(["p-tr"]);
+  });
+});

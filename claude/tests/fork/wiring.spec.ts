@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { getCapture } from "../../host/capture/append-handler.js";
 import { isDeparted } from "../../host/core-instances.js";
 import { FORK_BASE_FILENAME, parseForkDescriptor } from "../../host/fork/base.js";
+import { familyClaimsFor } from "../../host/fork/claims.js";
 import { forkStateOf } from "../../host/fork/registry.js";
 import * as hostState from "../../host/state.js";
 import { peekSessionStorage } from "../../host/storage/session-storage.js";
@@ -287,6 +288,14 @@ describe("fork wiring — the base's lifetime", () => {
       agentId: "fo",
     });
     expect(isDeparted(key)).toBe(false);
+  });
+
+  test("a session's family claims go with the session", async () => {
+    await harness.dispatch("classic.SessionStart", { session_id: "sess-z", transcript_path: "/t/sess-z.jsonl" });
+    familyClaimsFor("sess-z", "sess-z").claim(["x1"]);
+    expect(familyClaimsFor("sess-z", "probe").heldElsewhere(["x1"])?.key).toBe("sess-z");
+    await harness.dispatch("session.end", { reason: "exit" });
+    expect(familyClaimsFor("sess-z", "probe").heldElsewhere(["x1"])).toBeNull();
   });
 
   test("a loop that never served a conversation leaves no departed mark past its session", async () => {

@@ -318,6 +318,17 @@ export function compareFoldOrder(a: LedgerRecord, b: LedgerRecord): number {
   return a.seq - b.seq;
 }
 
+/** Read one ledger batch; a failed read is taken once more (a sync client or
+ *  a scanner may hold the file a moment) — a refusal for size is final. */
+async function readBatch(fs: FsAdapter, path: string): Promise<string> {
+  try {
+    return await fs.readText(path);
+  } catch (err) {
+    if (isCapRefusalText(errText(err))) throw err;
+    return await fs.readText(path);
+  }
+}
+
 /** Fold every ledger batch in the directory into the total order. */
 export async function foldLedger(fs: FsAdapter, dir: string, opts: FoldLedgerOpts = {}): Promise<FoldResult> {
   let names: string[];
@@ -354,7 +365,7 @@ export async function foldLedger(fs: FsAdapter, dir: string, opts: FoldLedgerOpt
     if (stoppedEarly) break; // an unread file leaves no census trace
     let text: string;
     try {
-      text = await fs.readText(`${dir}/${name}`);
+      text = await readBatch(fs, `${dir}/${name}`);
     } catch (err) {
       const message = errText(err);
       if (isCapRefusalText(message)) {

@@ -76,6 +76,7 @@ import {
   reloadCoreFor,
 } from "../host/core-instances.js";
 import * as bridge from "../host/engine-bridge.js";
+import { releaseAllClaims } from "../host/fork/claims.js";
 import { isConversationRow } from "../host/fork/detect.js";
 import { forkStepForRow, isForkPending, releaseAllForks, releaseFork } from "../host/fork/registry.js";
 import { installYieldLane } from "../host/graph/regex-sandbox.js";
@@ -1470,6 +1471,7 @@ async function teardownSessions(opts: { flush: boolean }): Promise<void> {
   if (opts.flush) await flushAllSessionStorage();
   releaseAllCaptures();
   releaseAllForks();
+  releaseAllClaims();
   clearDepartedMarks();
   releaseAllSessionStorage();
   releaseAllBindings();

@@ -563,9 +563,10 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
   let batchTotal = input.batchWindow?.total ?? totalChunks;
   let stageOpened = false;
   let done = 0;
-  let totalRecords = 0;
-  // the chunks the model was asked to observe (imports need no call)
+  // what the model was asked to observe and what it recorded (an import
+  // needs no call and says nothing of the model)
   let observedChunks = 0;
+  let modelRecords = 0;
   // unit-commit: one durable release every CHUNK_FLUSH_EVERY completed chunk
   // checkpoints (N counts CHUNKS, not extracted records — a kill mid-run
   // loses at most that unit) + a boundary drain when the run ends with a
@@ -635,7 +636,6 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
       await letGoAfter(index);
       return true;
     }
-    totalRecords += records.length;
     persistChunk(core, store, range, records, entryById, localResolver);
     await unitFlush(); // a unit checkpoint (the drain gathers every 5)
     input.widget.invalidateRoots();
@@ -907,6 +907,7 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
       // 0 records — the model's verdict, or the call was aborted mid-flight
       // (an aborted call is NOT a verdict: the range stays unobserved).
       if (records.length === EMPTY_RECORDS && input.signal.aborted) return;
+      modelRecords += records.length;
       if (!(await persistRange(chunk, records, chunkIndex))) return;
       // an all-bad chunk (every record cited a foreign id) — the user is warned.
       if (toolState.attempted > EMPTY_RECORDS && records.length === EMPTY_RECORDS) {
@@ -919,7 +920,7 @@ export async function runObserver(input: ObserverRunInput): Promise<void> {
 
     if (input.signal.aborted) return;
 
-    if (totalRecords === EMPTY_RECORDS && observedChunks > NONE) {
+    if (observedChunks > NONE && modelRecords === EMPTY_RECORDS) {
       notify("Observer returned no observations", "warning");
     }
   } catch (cause) {

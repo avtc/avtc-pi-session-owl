@@ -14,6 +14,7 @@ import type { ForkPoint, ForkPointSource, ParentCandidate } from "../../host/for
 import {
   _resetForks,
   type BaseCut,
+  DESCRIPTOR_WRITE_RETRY_MS,
   detectFork,
   FORK_REF_RETRY_MS,
   forkGate,
@@ -285,12 +286,28 @@ describe("fork registry — the base cut at the fork point", () => {
     expect(forkStateOf("s|f1")).toMatchObject({ status: "unavailable" });
   });
 
-  test("a failed descriptor write keeps the base ready (logged only)", async () => {
+  test("a failed descriptor write keeps the base ready and is written again on the timer lane", async () => {
     io.persistFails = true;
     const state = await detectFork("s|f1", "toolu_X", deps(io));
     await settleMicrotasks();
     expect(state.status).toBe("ready");
     expect(forkStateOf("s|f1")?.status).toBe("ready");
+    expect(io.persisted).toHaveLength(0);
+    // the loop may hand off meanwhile: its descriptor still defines its base
+    releaseFork("s|f1");
+    io.persistFails = false;
+    expect(await tick(io)).toBe(DESCRIPTOR_WRITE_RETRY_MS[0]);
+    expect(io.persisted.map((b) => b.parentLastUuid)).toEqual(["r1"]);
+    expect(io.timers).toHaveLength(0);
+  });
+
+  test("a descriptor write that keeps failing stops after its last re-write", async () => {
+    io.persistFails = true;
+    await detectFork("s|f1", "toolu_X", deps(io));
+    await settleMicrotasks();
+    for (const ms of DESCRIPTOR_WRITE_RETRY_MS) expect(await tick(io)).toBe(ms);
+    expect(io.timers).toHaveLength(0);
+    expect(io.persisted).toHaveLength(0);
   });
 });
 

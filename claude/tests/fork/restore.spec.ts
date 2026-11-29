@@ -384,6 +384,71 @@ describe("fork restore — a release or a failed read never answers a fork as ba
     expect(forkStateOf(key)).toBeUndefined();
   });
 
+  test("a restore in flight when the loop's spawn row arrives again settles with the base — it never waits on itself", async () => {
+    const key = await forkFamily("sess-r18", "fh");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fh" });
+    await handoff("sess-r18", "fh");
+    const dir = filesOf(key).dir;
+    const pinRead = holdingFirstReadUnder(key, dir); // a pin's restore reads the descriptor
+    const resolving = forkBaseFor(key, pinRead.files);
+    await settle();
+    const rowRead = holdingFirstReadUnder(key, dir); // the detection's look for one
+    const detecting = detectFork(key, "toolu_fh", {
+      candidates: () => [],
+      transcriptPath: null,
+      readText: () => Promise.reject(new Error("absent")),
+      after: (_ms, fn) => fn(),
+      cutBase: () => ({ kind: "none", reason: "unused" }),
+      persist: () => Promise.resolve(),
+      files: rowRead.files,
+    });
+    await settle();
+    pinRead.release(); // the restore finds the detection's PENDING entry
+    await settle();
+    rowRead.release(); // the detection finds the descriptor
+    expect(served(await resolving)).toEqual(detected);
+    await detecting;
+    expect(forkStateOf(key)).toMatchObject({ status: "ready", point: { basis: "descriptor" } });
+  });
+
+  test("a known fork's slow restore holds its spawn row only for a bounded wait; the loop's loads still get the base", async () => {
+    const key = await forkFamily("sess-r19", "fi");
+    const detected = served(readyBase(key));
+    await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fi" });
+    await handoff("sess-r19", "fi");
+    // the detection's look passes; the restore's own read of the descriptor is held
+    let reads = 0;
+    let release: () => void = () => {};
+    const files = filesWith(key, (path, read) => {
+      if (!path.endsWith(FORK_BASE_FILENAME)) return read();
+      reads += 1;
+      if (reads !== 2) return read();
+      return new Promise<string>((resolve, reject) => {
+        release = () => void read().then(resolve, reject);
+      });
+    });
+    let waited: (() => void) | null = null;
+    const detecting = detectFork(key, "toolu_fi", {
+      candidates: () => [],
+      transcriptPath: null,
+      readText: () => Promise.reject(new Error("absent")),
+      after: (_ms, fn) => {
+        waited = fn;
+      },
+      cutBase: () => ({ kind: "none", reason: "unused" }),
+      persist: () => Promise.resolve(),
+      files,
+    });
+    await settle();
+    expect(waited).not.toBeNull();
+    (waited as unknown as () => void)(); // the wait runs out
+    await detecting;
+    expect(forkStateOf(key)?.status).not.toBe("ready"); // the restore goes on behind the row
+    release();
+    expect(served(await forkBaseFor(key, filesOf(key)))).toEqual(detected);
+  });
+
   test("a failed descriptor read rejects and remembers nothing: the next resolution restores", async () => {
     const key = await forkFamily("sess-r10", "fy");
     const detected = served(readyBase(key));

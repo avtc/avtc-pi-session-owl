@@ -1130,6 +1130,26 @@ describe("runObserver — the family's observations of a shared stretch", () => 
     expect(notes).not.toContain("Observer returned no observations");
   });
 
+  test("a run whose model returned nothing warns even when it imported records", async () => {
+    const r = await rigUp("obs-reuse-warn", gap(), true);
+    const notes: string[] = [];
+    const fx = makeRunner([async () => ({})]);
+    await runObserver({
+      core: r.core,
+      store: r.store,
+      settings: WHOLE,
+      unobserved: gap(),
+      splitAfter: SHARED,
+      familyObservations: async () => familyWith("t1", "t2", [sourceRecord]),
+      signal: new AbortController().signal,
+      widget: NO_OP_WIDGET,
+      notify: (m) => notes.push(m),
+      runStageFn: fx.runner,
+    });
+    expect(fx.calls).toHaveLength(1);
+    expect(notes).toContain("Observer returned no observations");
+  });
+
   test("the conversation's own stretch never imports — even an entry matching it", async () => {
     const { fx, coverage } = await observe(
       "obs-reuse-own",
@@ -1430,9 +1450,9 @@ describe("runObserver — claims over a shared stretch", () => {
     const forkRun = observeAs(fork, "fork", sessionId, forkGap, new Set(["u2"]), forkFx, familyOf(main, "main"), live);
     await forkInCall.opened;
     mainGate.open(); // main persists t1..t2 and reaches the fork's stretch
-    await ticks();
     const probe = familyClaimsFor(sessionId, "probe");
-    expect(probe.heldElsewhere(["t1", "t2"])).toBeNull(); // main waits holding nothing
+    // main waits holding nothing (awaited, not timed: the persist re-pins the core)
+    await vi.waitFor(() => expect(probe.heldElsewhere(["t1", "t2"])).toBeNull(), { timeout: 2000, interval: 5 });
     expect(probe.heldElsewhere(["u1", "u2"])?.key).toBe("fork");
     expect(mainFx.calls).toHaveLength(1);
     forkGate.open();
