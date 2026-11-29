@@ -118,6 +118,11 @@ export function getSessionStorage(key: string, sessionId: string, agentId: strin
   return set;
 }
 
+/** The loop's storage set when one is resident (never creates one). */
+export function peekSessionStorage(key: string): SessionStorage | undefined {
+  return instances.get(key);
+}
+
 /** Flush one assembly's still-buffered rows and records (best-effort,
  *  per-writer: one failing flush never blocks the rest). The durability
  *  seam BEFORE any release — a released writer's buffer is gone with it. */

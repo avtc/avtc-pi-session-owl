@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
 
-// The fork registry's detection lifecycle: resolved at the first row from the
-// parent rows (the reference line cross-checks), PENDING while neither source
-// answers, settled from the reference on the timer lane, unavailable when it
-// never resolves. Timer-lane callbacks are queued and run by the test.
+// The fork registry's lifecycle: the fork point resolved at the first row
+// from the parent rows (the reference line cross-checks), PENDING while
+// neither source answers, settled from the reference on the timer lane,
+// unavailable when it never resolves; a resolved point is cut into a base at
+// once or once the parent's records are read, and the ready base's
+// descriptor is persisted. Timer-lane callbacks are queued and run by the test.
 import { beforeEach, describe, expect, test } from "vitest";
 import type { ClaudeRow } from "../../host/capture/grouper.js";
-import type { ForkPointSource, ParentCandidate } from "../../host/fork/detect.js";
+import { type ForkBase, forkBaseFrom } from "../../host/fork/base.js";
+import type { ForkPoint, ForkPointSource, ParentCandidate } from "../../host/fork/detect.js";
 import {
   _resetForks,
+  type BaseCut,
   detectFork,
   FORK_REF_RETRY_MS,
   forkGate,
@@ -40,10 +44,26 @@ const mainRows = [
 const refText = (parentLastUuid: string) =>
   `${JSON.stringify({ type: "fork-context-ref", agentId: "f1", parentSessionId: "s", parentLastUuid, contextLength: 3 })}\n`;
 
+function baseAt(point: ForkPoint): ForkBase {
+  return forkBaseFrom({
+    point,
+    parentSessionId: "s",
+    parentDir: "/owl/s",
+    rows: [],
+    ownRecords: [],
+    live: { producerId: "p-main", lastSeq: 4 },
+    parentBase: null,
+    createdAt: 1,
+  });
+}
+
 interface Io {
   files: Map<string, string>;
   timers: Array<{ ms: number; fn: () => void }>;
   candidates: ParentCandidate[];
+  cut: (point: ForkPoint) => BaseCut;
+  persisted: ForkBase[];
+  persistFails: boolean;
 }
 
 function deps(io: Io) {
@@ -58,7 +78,17 @@ function deps(io: Io) {
     after: (ms: number, fn: () => void) => {
       io.timers.push({ ms, fn });
     },
+    cutBase: (point: ForkPoint) => io.cut(point),
+    persist: async (base: ForkBase) => {
+      if (io.persistFails) throw new Error("EACCES");
+      io.persisted.push(base);
+    },
   };
+}
+
+/** Let queued microtasks (reads, cut resolutions) settle. */
+async function settleMicrotasks(): Promise<void> {
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
 }
 
 /** Run the next queued timer-lane callback and let its reads settle. */
@@ -66,7 +96,7 @@ async function tick(io: Io): Promise<number | undefined> {
   const next = io.timers.shift();
   if (next === undefined) return undefined;
   next.fn();
-  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  await settleMicrotasks();
   return next.ms;
 }
 
@@ -74,7 +104,14 @@ let io: Io;
 
 beforeEach(() => {
   _resetForks();
-  io = { files: new Map(), timers: [], candidates: [{ key: "s", agentId: null, source: source(mainRows) }] };
+  io = {
+    files: new Map(),
+    timers: [],
+    candidates: [{ key: "s", agentId: null, source: source(mainRows) }],
+    cut: (point) => ({ kind: "ready", base: baseAt(point) }),
+    persisted: [],
+    persistFails: false,
+  };
 });
 
 describe("fork registry — detection at the first row", () => {
@@ -83,7 +120,7 @@ describe("fork registry — detection at the first row", () => {
     expect(isForkPending("s|f1")).toBe(true); // never baseless while the reference is read
     expect(forkGate("s|f1")).toBeDefined();
     const state = await run;
-    expect(state).toMatchObject({ status: "detected", point: { parentKey: "s", parentLastUuid: "r1" } });
+    expect(state).toMatchObject({ status: "ready", point: { parentKey: "s", parentLastUuid: "r1" } });
     await forkGate("s|f1");
     expect(forkGate("s|f1")).toBeUndefined();
     expect(io.timers).toHaveLength(0);
@@ -92,13 +129,13 @@ describe("fork registry — detection at the first row", () => {
   test("a readable reference that disagrees and is known to the parent wins", async () => {
     io.files.set("/t/s/subagents/agent-f1.jsonl", refText("u0"));
     const state = await detectFork("s|f1", "toolu_X", deps(io));
-    expect(state).toMatchObject({ status: "detected", point: { parentLastUuid: "u0", basis: "ref" } });
+    expect(state).toMatchObject({ status: "ready", point: { parentLastUuid: "u0", basis: "ref" } });
   });
 
   test("neither source answers: PENDING, then the reference read on the timer lane settles it", async () => {
     io.candidates = [];
     const state = await detectFork("s|f1", "toolu_X", deps(io));
-    expect(state.status).toBe("pending");
+    expect(state).toMatchObject({ status: "pending", point: null, rows: null });
     expect(isForkPending("s|f1")).toBe(true);
     expect(await tick(io)).toBe(FORK_REF_RETRY_MS[0]);
     expect(isForkPending("s|f1")).toBe(true); // still unreadable — the next re-read is queued
@@ -107,7 +144,7 @@ describe("fork registry — detection at the first row", () => {
     io.files.set("/t/s/subagents/agent-f1.jsonl", refText("r1"));
     await tick(io);
     expect(forkStateOf("s|f1")).toMatchObject({
-      status: "detected",
+      status: "ready",
       point: { parentLastUuid: "r1", basis: "derived" },
     });
     expect(io.timers).toHaveLength(0);
@@ -143,5 +180,82 @@ describe("fork registry — detection at the first row", () => {
     await tick(io);
     expect(forkStateOf("s|f1")).toBeUndefined();
     expect(io.timers).toHaveLength(0);
+  });
+});
+
+describe("fork registry — the base cut at the fork point", () => {
+  test("a base cut at once is ready and its descriptor is persisted once", async () => {
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    expect(state.status).toBe("ready");
+    await settleMicrotasks();
+    expect(io.persisted).toHaveLength(1);
+    expect(io.persisted[0]?.parentLastUuid).toBe("r1");
+  });
+
+  test("a base whose parent records are read later stays PENDING with its rows, then turns ready", async () => {
+    let resolveBase: (base: ForkBase | null) => void = () => {};
+    const rows: MirroredRow[] = [{ uuid: "u0", parentUuid: null, row: {} }];
+    io.cut = () => ({
+      kind: "later",
+      rows,
+      base: new Promise<ForkBase | null>((resolve) => {
+        resolveBase = resolve;
+      }),
+    });
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    expect(state).toMatchObject({ status: "pending", point: { parentLastUuid: "r1" }, rows });
+    expect(isForkPending("s|f1")).toBe(true);
+    expect(io.persisted).toHaveLength(0);
+    const point = state.status === "pending" ? state.point : null;
+    if (point === null) throw new Error("the point is known");
+    resolveBase(baseAt(point));
+    await settleMicrotasks();
+    expect(forkStateOf("s|f1")?.status).toBe("ready");
+    expect(io.persisted).toHaveLength(1);
+  });
+
+  test("a later cut that fails or finds nothing settles as unavailable (nothing persisted)", async () => {
+    io.cut = () => ({ kind: "later", rows: [], base: Promise.reject(new Error("EIO")) });
+    await detectFork("s|f1", "toolu_X", deps(io));
+    await settleMicrotasks();
+    expect(forkStateOf("s|f1")).toMatchObject({ status: "unavailable" });
+    _resetForks();
+    io.cut = () => ({ kind: "later", rows: [], base: Promise.resolve(null) });
+    await detectFork("s|f2", "toolu_X", deps(io));
+    await settleMicrotasks();
+    expect(forkStateOf("s|f2")).toMatchObject({ status: "unavailable" });
+    expect(io.persisted).toHaveLength(0);
+  });
+
+  test("a later cut landing after a release never resurrects the entry", async () => {
+    let resolveBase: (base: ForkBase) => void = () => {};
+    io.cut = () => ({
+      kind: "later",
+      rows: [],
+      base: new Promise<ForkBase>((resolve) => {
+        resolveBase = resolve;
+      }),
+    });
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    releaseFork("s|f1");
+    if (state.status !== "pending" || state.point === null) throw new Error("pending with a point");
+    resolveBase(baseAt(state.point));
+    await settleMicrotasks();
+    expect(forkStateOf("s|f1")).toBeUndefined();
+    expect(io.persisted).toHaveLength(0);
+  });
+
+  test("a parent that cannot be cut makes the base unavailable", async () => {
+    io.cut = () => ({ kind: "none", reason: "the parent holds no storage" });
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    expect(state).toMatchObject({ status: "unavailable", reason: "the parent holds no storage" });
+  });
+
+  test("a failed descriptor write keeps the base ready (logged only)", async () => {
+    io.persistFails = true;
+    const state = await detectFork("s|f1", "toolu_X", deps(io));
+    await settleMicrotasks();
+    expect(state.status).toBe("ready");
+    expect(forkStateOf("s|f1")?.status).toBe("ready");
   });
 });

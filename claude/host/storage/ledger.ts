@@ -89,6 +89,12 @@ export class LedgerWriter {
     this.producerId = producerId;
   }
 
+  /** The newest seq this writer assigned (0 before its first record) — the
+   *  high-water mark of everything it has written so far. */
+  get lastSeq(): number {
+    return this.seq;
+  }
+
   /** Append a record; returns its ledger id (producerId:seq). */
   append(kind: LedgerKind, payload: unknown, marker: string, at: string = marker): string {
     this.seq += 1;

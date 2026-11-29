@@ -6,6 +6,10 @@ import { getCapture, residentCaptures } from "../capture/append-handler.js";
 import type { ClaudeRow } from "../capture/grouper.js";
 import { errDetail } from "../log/err-detail.js";
 import { conversationKey } from "../state.js";
+import { foldLedger, type LedgerRecord } from "../storage/ledger.js";
+import type { MirroredRow } from "../storage/mirror.js";
+import { getSessionStorage, peekSessionStorage } from "../storage/session-storage.js";
+import { baseRowsOf, type ForkBase, forkBaseFrom, writeForkDescriptor } from "./base.js";
 import {
   type ForkContextRef,
   type ForkPoint,
@@ -16,15 +20,27 @@ import {
   resolveForkPoint,
 } from "./detect.js";
 // The fork registry: what is known about each fork loop's base, keyed by the
-// fork's conversation key. Filled at the fork's first row; a base that cannot
-// be resolved from the parent rows waits PENDING for the fork transcript's
-// reference line (read again on the timer lane), then settles as detected or
-// unavailable (the fork serves its own state only).
+// fork's conversation key. Filled at the fork's first row; a fork point that
+// cannot be resolved from the parent rows waits PENDING for the fork
+// transcript's reference line (read again on the timer lane); a known point
+// whose parent records must be read first waits PENDING with its rows cut.
+// Each settles as ready (the base is cut and its descriptor written) or
+// unavailable (the fork serves its own state only). An entry outlives the
+// loop's per-turn release and is dropped at the subagent's handoff and at
+// session end.
 
 export type ForkState =
-  | { status: "detected"; toolUseId: string; point: ForkPoint }
-  | { status: "pending"; toolUseId: string }
+  | { status: "ready"; toolUseId: string; point: ForkPoint; base: ForkBase }
+  | { status: "pending"; toolUseId: string; point: ForkPoint | null; rows: readonly MirroredRow[] | null }
   | { status: "unavailable"; toolUseId: string; reason: string };
+
+/** A base cut from the parent at a fork point: at once (the parent's records
+ *  are at hand), later (its records must be read first — the rows are cut
+ *  already), or not at all. */
+export type BaseCut =
+  | { kind: "ready"; base: ForkBase }
+  | { kind: "later"; rows: readonly MirroredRow[]; base: Promise<ForkBase | null> }
+  | { kind: "none"; reason: string };
 
 export interface ForkDetectDeps {
   /** The parent candidates, re-read at every attempt (main first). */
@@ -35,6 +51,10 @@ export interface ForkDetectDeps {
   readText(path: string): Promise<string>;
   /** Run a callback later on the timer lane (off every hook budget). */
   after(ms: number, fn: () => void): void;
+  /** Cut the parent's state at a resolved fork point. */
+  cutBase(point: ForkPoint): BaseCut;
+  /** Persist a ready base's descriptor (a rejection is logged). */
+  persist(base: ForkBase): Promise<void>;
 }
 
 /** The timer-lane re-reads of a PENDING fork's reference line. */
@@ -74,14 +94,25 @@ function describe(point: ForkPoint): string {
   return `parent=${parent} parentLastUuid=${point.parentLastUuid} basis=${point.basis}`;
 }
 
-function settle(key: string, toolUseId: string, point: ForkPoint | null, reason: string): ForkState {
-  const next: ForkState =
-    point !== null ? { status: "detected", toolUseId, point } : { status: "unavailable", toolUseId, reason };
+function unavailable(key: string, toolUseId: string, reason: string): ForkState {
+  const next: ForkState = { status: "unavailable", toolUseId, reason };
   forks.set(key, next);
-  if (point === null) {
-    log.info(`fork: base unavailable key=${key} — ${reason}; the fork serves its own state`);
-    return next;
-  }
+  log.info(`fork: base unavailable key=${key} — ${reason}; the fork serves its own state`);
+  return next;
+}
+
+function ready(key: string, toolUseId: string, point: ForkPoint, base: ForkBase, deps: ForkDetectDeps): ForkState {
+  const next: ForkState = { status: "ready", toolUseId, point, base };
+  forks.set(key, next);
+  log.info(`fork: base ready key=${key} rows=${base.rows.length} records=${base.records.length}`);
+  void deps.persist(base).catch((err: unknown) => {
+    log.warn(`fork: base descriptor write failed key=${key}: ${errDetail(err)}`);
+  });
+  return next;
+}
+
+/** A fork point is known: cut the parent's state at it. */
+function settle(key: string, toolUseId: string, point: ForkPoint, deps: ForkDetectDeps): ForkState {
   if (point.derivedUuid !== null && point.refUuid !== null && point.derivedUuid !== point.refUuid) {
     log.info(
       `fork: fork point mismatch key=${key} derived=${point.derivedUuid} ref=${point.refUuid} — ${
@@ -90,14 +121,31 @@ function settle(key: string, toolUseId: string, point: ForkPoint | null, reason:
     );
   }
   log.info(`fork: detected key=${key} ${describe(point)}`);
-  return next;
+  const cut = deps.cutBase(point);
+  if (cut.kind === "none") return unavailable(key, toolUseId, cut.reason);
+  if (cut.kind === "ready") return ready(key, toolUseId, point, cut.base, deps);
+  const pending: ForkState = { status: "pending", toolUseId, point, rows: cut.rows };
+  forks.set(key, pending);
+  log.info(`fork: base pending key=${key} — the parent's records are read first`);
+  void cut.base.then(
+    (base) => {
+      if (forks.get(key) !== pending) return; // released meanwhile
+      if (base === null) unavailable(key, toolUseId, "the parent's records could not be cut");
+      else ready(key, toolUseId, point, base, deps);
+    },
+    (err: unknown) => {
+      if (forks.get(key) !== pending) return;
+      unavailable(key, toolUseId, `the parent's records could not be read: ${errDetail(err)}`);
+    },
+  );
+  return pending;
 }
 
 function retryPending(key: string, pending: ForkState, deps: ForkDetectDeps, attempt: number): void {
   const toolUseId = pending.toolUseId;
   const delay = FORK_REF_RETRY_MS[attempt];
   if (delay === undefined) {
-    settle(key, toolUseId, null, "the fork transcript's reference line never became readable");
+    unavailable(key, toolUseId, "the fork transcript's reference line never became readable");
     return;
   }
   deps.after(delay, () => {
@@ -106,8 +154,8 @@ function retryPending(key: string, pending: ForkState, deps: ForkDetectDeps, att
       const ref = await readRef(deps);
       if (forks.get(key) !== pending) return;
       const point = resolveForkPoint(deps.candidates(), toolUseId, ref);
-      if (point !== null) settle(key, toolUseId, point, "");
-      else if (ref !== null) settle(key, toolUseId, null, `the parent row ${ref.parentLastUuid} is not resident`);
+      if (point !== null) settle(key, toolUseId, point, deps);
+      else if (ref !== null) unavailable(key, toolUseId, `the parent row ${ref.parentLastUuid} is not resident`);
       else retryPending(key, pending, deps, attempt + 1);
     })().catch((err: unknown) => {
       log.warn(`fork: reference re-read failed key=${key}: ${errDetail(err)}`);
@@ -125,14 +173,14 @@ function retryPending(key: string, pending: ForkState, deps: ForkDetectDeps, att
 export function detectFork(key: string, toolUseId: string, deps: ForkDetectDeps): Promise<ForkState> {
   // PENDING from the first moment: nothing may read the fork as baseless
   // while its reference line is being read
-  const pending: ForkState = { status: "pending", toolUseId };
+  const pending: ForkState = { status: "pending", toolUseId, point: null, rows: null };
   forks.set(key, pending);
   const run = (async (): Promise<ForkState> => {
     const ref = await readRef(deps);
     if (forks.get(key) !== pending) return forks.get(key) ?? pending; // released meanwhile
     const point = resolveForkPoint(deps.candidates(), toolUseId, ref);
-    if (point !== null) return settle(key, toolUseId, point, "");
-    if (ref !== null) return settle(key, toolUseId, null, `the parent row ${ref.parentLastUuid} is not resident`);
+    if (point !== null) return settle(key, toolUseId, point, deps);
+    if (ref !== null) return unavailable(key, toolUseId, `the parent row ${ref.parentLastUuid} is not resident`);
     log.info(`fork: base pending key=${key} toolUseId=${toolUseId} — waiting for the fork transcript's reference`);
     retryPending(key, pending, deps, 0);
     return pending;
@@ -168,6 +216,54 @@ export interface ForkRowIo {
   sessionTranscriptPath: string | null;
   readText(path: string): Promise<string>;
   after(ms: number, fn: () => void): void;
+  now(): number;
+}
+
+/**
+ * Cut a resident parent's state at a fork point: its served rows at once;
+ * its records at once when its prepared context is loaded, else after its
+ * ledger is folded on the timer lane — the live writer's mark is taken now,
+ * so the later read cannot let the parent's post-fork records in.
+ */
+function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): BaseCut {
+  const storage = peekSessionStorage(point.parentKey);
+  if (storage === undefined) return { kind: "none", reason: `the parent ${point.parentKey} holds no storage` };
+  const parentState = forks.get(point.parentKey);
+  if (parentState?.status === "pending") return { kind: "none", reason: "the parent fork's own base is still pending" };
+  const parentBase = parentState?.status === "ready" ? parentState.base : null;
+  const shared = storage.sharedPrepared;
+  const prepared = shared !== null && shared !== undefined && shared.sessionId === sessionId ? shared.context : null;
+  const rows = baseRowsOf(
+    storage.mirror,
+    prepared === null ? null : (leafId) => prepared.branchThrough(leafId),
+    point.parentLastUuid,
+  );
+  if (rows === null) return { kind: "none", reason: `the parent does not serve the row ${point.parentLastUuid}` };
+  const live = { producerId: storage.ledger.producerId, lastSeq: storage.ledger.lastSeq };
+  const createdAt = io.now();
+  const assemble = (ownRecords: readonly LedgerRecord[]): ForkBase =>
+    forkBaseFrom({
+      point,
+      parentSessionId: sessionId,
+      parentDir: storage.dir,
+      rows,
+      ownRecords,
+      live,
+      parentBase,
+      createdAt,
+    });
+  if (prepared !== null) {
+    return { kind: "ready", base: assemble([...prepared.recordsRef.flushed, ...storage.ledger.liveRecords()]) };
+  }
+  const base = new Promise<ForkBase>((resolve, reject) => {
+    io.after(0, () => {
+      foldLedger(storage.fs, storage.dir).then(
+        (fold) => resolve(assemble([...fold.records, ...storage.ledger.liveRecords()])),
+        reject,
+      );
+    });
+  });
+  return { kind: "later", rows, base };
 }
 
 /**
@@ -193,12 +289,15 @@ export async function forkStepForRow(
   if (spawn === null) return;
   const own = getCapture(key);
   if (own !== undefined && own.rowCache.size > 0) return; // a spawn mid-loop: this loop forks a child
+  const forkStorage = getSessionStorage(key, sessionId, agentId);
   await detectFork(key, spawn.toolUseId, {
     candidates: () => parentCandidatesFor(sessionId, key),
     transcriptPath:
       io.sessionTranscriptPath === null ? null : forkTranscriptPath(io.sessionTranscriptPath, sessionId, agentId),
     readText: io.readText,
     after: io.after,
+    cutBase: (point) => cutFromParent(point, sessionId, io),
+    persist: (base) => writeForkDescriptor(forkStorage.fs, forkStorage.dir, base),
   });
 }
 

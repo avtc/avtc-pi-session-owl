@@ -301,6 +301,10 @@ export interface PreparedContext {
   isMarkerLive: LivePredicate;
   /** The last served branch (uuid order). */
   lastBranch(): string[];
+  /** The branch this context serves through `leafId` (the live-branch
+   *  override applied), ending at the leaf; null when the leaf is not on it.
+   *  Read-only: the last served branch is untouched. */
+  branchThrough(leafId: string): string[] | null;
   /** The reconciliation's live-branch override: after a detected rewind the
    *  served branch is the detected live path (the mirror's own edges may be
    *  inferred/absent — the platform append envelope carries no parentUuid);
@@ -491,6 +495,20 @@ export async function prepareStoreContext(
   // Failure keeps the buffer (flush restores its tail) for the next flush.
   let liveBranchOverride: string[] | null = null;
   let liveBranchDead: ReadonlySet<string> = new Set();
+  /** The branch served for a leaf: the reconciliation's live path PLUS every
+   *  row observed after its anchor (post-divergence arrivals serve — the
+   *  branch grows, it never freezes) minus the DEAD set (a dead-tail row that
+   *  arrived after the anchor must not leak back in); without an override,
+   *  the mirror's branch for the leaf. */
+  const servedOrder = (leafId: string | null): string[] => {
+    if (liveBranchOverride === null) return branchForLeaf(mirror, leafId);
+    const arrival = mirror.arrivalOrder();
+    const anchorIdx = arrival.indexOf(liveBranchOverride[liveBranchOverride.length - 1] ?? "");
+    const inOverride = new Set(liveBranchOverride);
+    const after =
+      anchorIdx >= 0 ? arrival.slice(anchorIdx + 1).filter((u) => !inOverride.has(u) && !liveBranchDead.has(u)) : [];
+    return [...liveBranchOverride, ...after];
+  };
   const ctx: StoreContext = {
     appendEntry(customType: string, data: unknown): void {
       if (customType === OBSERVATION_TYPE) {
@@ -543,22 +561,7 @@ export async function prepareStoreContext(
       return mirror.tipUuid();
     },
     getBranch(leafId: string | null): StoreEntry[] {
-      if (liveBranchOverride !== null) {
-        // the reconciliation's live path PLUS every row observed after its
-        // anchor (post-divergence arrivals serve — the branch grows, it
-        // never freezes) minus the DEAD set (a dead-tail row that arrived
-        // after the anchor must not leak back in)
-        const arrival = mirror.arrivalOrder();
-        const anchorIdx = arrival.indexOf(liveBranchOverride[liveBranchOverride.length - 1] ?? "");
-        const inOverride = new Set(liveBranchOverride);
-        const after =
-          anchorIdx >= 0
-            ? arrival.slice(anchorIdx + 1).filter((u) => !inOverride.has(u) && !liveBranchDead.has(u))
-            : [];
-        setLastBranch([...liveBranchOverride, ...after]);
-      } else {
-        setLastBranch(branchForLeaf(mirror, leafId));
-      }
+      setLastBranch(servedOrder(leafId));
       const records = [...flushed, ...ledger.liveRecords()];
       return buildBranch(lastBranch, records, snapshot, mirror.arrivalOrder(), reportRide);
     },
@@ -583,6 +586,11 @@ export async function prepareStoreContext(
     isMarkerLive: (uuid: string) => lastBranchSet.has(uuid),
     runAnchor,
     lastBranch: () => lastBranch,
+    branchThrough: (leafId: string) => {
+      const order = servedOrder(leafId);
+      const at = order.indexOf(leafId);
+      return at < 0 ? null : order.slice(0, at + 1);
+    },
     setLiveBranch: (uuids: readonly string[] | null, dead?: ReadonlySet<string>) => {
       liveBranchOverride = uuids === null ? null : [...uuids];
       liveBranchDead = dead ?? new Set();

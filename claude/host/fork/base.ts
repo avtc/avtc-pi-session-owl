@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
+
+// The fork base: the parent conversation's served state at the fork moment,
+// cut at the fork point — the parent rows through `parentLastUuid` and every
+// parent record that existed then. Records are cut by identity (a
+// per-producer high-water mark): the fold never drops a record, so a cut by
+// branch position would let the parent's later records in. The arrays are
+// frozen copies — later parent writes never reach a base. The descriptor in
+// the fork's directory is the base's durable definition; the in-memory base
+// is a cache of it.
+
+import type { FsAdapter } from "../storage/fs-adapter.js";
+import type { LedgerRecord } from "../storage/ledger.js";
+import type { MirroredRow } from "../storage/mirror.js";
+import type { ForkPoint } from "./detect.js";
+
+/** Per producer: the newest seq that belongs to the base. */
+export type HighWater = Readonly<Record<string, number>>;
+
+export interface ForkBase {
+  parentKey: string;
+  parentSessionId: string;
+  parentAgentId: string | null;
+  parentLastUuid: string;
+  hw: HighWater;
+  /** The parent's served rows through the fork point (arrival order). */
+  rows: readonly MirroredRow[];
+  /** The parent's records within the high-water mark (inherited ones too). */
+  records: readonly LedgerRecord[];
+  /** The parent's own directory (its records' snapshot parts live there). */
+  parentDir: string;
+  /** The writer directory of each record the PARENT inherited (a fork of a
+   *  fork: the grandparent's records resolve their parts there). */
+  inheritedDirs: ReadonlyMap<string, string>;
+  createdAt: number;
+}
+
+/** A record's identity (stable across ledger rewrites). */
+function recordIdOf(record: LedgerRecord): string {
+  return `${record.producerId}:${record.seq}`;
+}
+
+/** The directory holding a base record's snapshot parts. */
+export function partsDirOf(base: ForkBase, record: LedgerRecord): string {
+  return base.inheritedDirs.get(recordIdOf(record)) ?? base.parentDir;
+}
+
+/** The parent's row reads a base needs. */
+export interface ParentRowSource {
+  rowByUuid(uuid: string): MirroredRow | undefined;
+  arrivalOrder(): string[];
+  servedBranch(leafId: string): string[] | null;
+}
+
+/**
+ * The parent rows through the fork point: the branch the parent serves
+ * through it (`branchThrough` — the prepared context's view with a rewind's
+ * live branch applied — when the parent's context is loaded, else the
+ * mirror's chain), keeping only rows that arrived no later than the point (a
+ * result attached to an on-chain row but arriving after the point belongs to
+ * the parent's later turn). Null when the parent does not know the point.
+ */
+export function baseRowsOf(
+  mirror: ParentRowSource,
+  branchThrough: ((leafId: string) => string[] | null) | null,
+  parentLastUuid: string,
+): readonly MirroredRow[] | null {
+  const order = branchThrough?.(parentLastUuid) ?? mirror.servedBranch(parentLastUuid);
+  if (order === null) return null;
+  const arrival = mirror.arrivalOrder();
+  const pointAt = arrival.indexOf(parentLastUuid);
+  if (pointAt < 0) return null;
+  const arrivedBy = new Set(arrival.slice(0, pointAt + 1));
+  const rows: MirroredRow[] = [];
+  for (const uuid of order) {
+    if (!arrivedBy.has(uuid)) continue;
+    const row = mirror.rowByUuid(uuid);
+    if (row !== undefined) rows.push(row);
+  }
+  return Object.freeze(rows);
+}
+
+/** The parent's live writer at the fork moment: everything it wrote so far
+ *  belongs to the base, nothing it writes later does. */
+export interface LiveWriterMark {
+  producerId: string;
+  lastSeq: number;
+}
+
+/**
+ * The high-water mark over the parent's records at hand: per producer, its
+ * newest seq — except the parent's live writer, capped at its mark (records
+ * at hand may have been read after the fork moment; a closed producer never
+ * writes again, the live one is cut where it stood).
+ */
+export function highWaterOf(records: Iterable<LedgerRecord>, live: LiveWriterMark | null): Record<string, number> {
+  const hw: Record<string, number> = {};
+  for (const r of records) {
+    if (live !== null && r.producerId === live.producerId) continue;
+    const max = hw[r.producerId];
+    if (max === undefined || r.seq > max) hw[r.producerId] = r.seq;
+  }
+  if (live !== null) hw[live.producerId] = live.lastSeq;
+  return hw;
+}
+
+/** The records within a high-water mark (a producer it does not name wrote
+ *  after the fork moment — excluded). */
+export function withinHighWater(records: Iterable<LedgerRecord>, hw: HighWater): LedgerRecord[] {
+  const out: LedgerRecord[] = [];
+  for (const r of records) {
+    const max = hw[r.producerId];
+    if (max !== undefined && r.seq <= max) out.push(r);
+  }
+  return out;
+}
+
+export interface ForkBaseInputs {
+  point: ForkPoint;
+  parentSessionId: string;
+  parentDir: string;
+  rows: readonly MirroredRow[];
+  /** The parent's own records at hand (its fold ∪ its live records; a fold
+   *  read after the fork moment is cut by the live writer's mark). */
+  ownRecords: readonly LedgerRecord[];
+  live: LiveWriterMark | null;
+  /** The parent's own base when the parent is itself a fork. */
+  parentBase: ForkBase | null;
+  createdAt: number;
+}
+
+/** Assemble a frozen base from the parent's state at the fork moment. */
+export function forkBaseFrom(inputs: ForkBaseInputs): ForkBase {
+  const own = highWaterOf(inputs.ownRecords, inputs.live);
+  const inherited = inputs.parentBase;
+  const hw: Record<string, number> = { ...(inherited?.hw ?? {}) };
+  for (const [producer, seq] of Object.entries(own)) {
+    const prior = hw[producer];
+    hw[producer] = prior === undefined ? seq : Math.max(prior, seq);
+  }
+  const byId = new Map<string, LedgerRecord>();
+  const inheritedDirs = new Map<string, string>();
+  for (const r of inherited?.records ?? []) {
+    const id = recordIdOf(r);
+    byId.set(id, r);
+    if (inherited !== null) inheritedDirs.set(id, partsDirOf(inherited, r));
+  }
+  for (const r of withinHighWater(inputs.ownRecords, hw)) {
+    const id = recordIdOf(r);
+    if (!byId.has(id)) byId.set(id, r);
+  }
+  return Object.freeze({
+    parentKey: inputs.point.parentKey,
+    parentSessionId: inputs.parentSessionId,
+    parentAgentId: inputs.point.parentAgentId,
+    parentLastUuid: inputs.point.parentLastUuid,
+    hw: Object.freeze(hw),
+    rows: inputs.rows,
+    records: Object.freeze([...byId.values()]),
+    parentDir: inputs.parentDir,
+    inheritedDirs,
+    createdAt: inputs.createdAt,
+  });
+}
+
+// ---- the descriptor ----------------------------------------------------------------
+
+/** The descriptor's name in the fork's directory — outside every directory
+ *  reader's pattern (mirror batches, tail anchors, ledger batches, snapshot
+ *  parts named by their records). */
+export const FORK_BASE_FILENAME = "fork-base.json";
+
+export interface ForkDescriptor {
+  v: 1;
+  parentSessionId: string;
+  parentAgentId: string | null;
+  parentLastUuid: string;
+  hw: HighWater;
+  createdAt: number;
+}
+
+export function forkDescriptorOf(base: ForkBase): ForkDescriptor {
+  return {
+    v: 1,
+    parentSessionId: base.parentSessionId,
+    parentAgentId: base.parentAgentId,
+    parentLastUuid: base.parentLastUuid,
+    hw: base.hw,
+    createdAt: base.createdAt,
+  };
+}
+
+/** A descriptor parsed from its file text (null for any other shape). */
+export function parseForkDescriptor(text: string): ForkDescriptor | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof value !== "object" || value === null) return null;
+  const d = value as Record<string, unknown>;
+  if (d.v !== 1) return null;
+  if (typeof d.parentSessionId !== "string" || typeof d.parentLastUuid !== "string") return null;
+  if (d.parentAgentId !== null && typeof d.parentAgentId !== "string") return null;
+  if (typeof d.createdAt !== "number") return null;
+  if (typeof d.hw !== "object" || d.hw === null || Array.isArray(d.hw)) return null;
+  const hw: Record<string, number> = {};
+  for (const [producer, seq] of Object.entries(d.hw as Record<string, unknown>)) {
+    if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0) return null;
+    hw[producer] = seq;
+  }
+  return {
+    v: 1,
+    parentSessionId: d.parentSessionId,
+    parentAgentId: d.parentAgentId,
+    parentLastUuid: d.parentLastUuid,
+    hw,
+    createdAt: d.createdAt,
+  };
+}
+
+/** Write a base's descriptor into the fork's directory (rejects on failure). */
+export async function writeForkDescriptor(fs: FsAdapter, forkDir: string, base: ForkBase): Promise<void> {
+  await fs.writeText(`${forkDir}/${FORK_BASE_FILENAME}`, `${JSON.stringify(forkDescriptorOf(base))}\n`);
+}
+
+/** Read a fork's descriptor (null when absent or unparseable). */
+export async function readForkDescriptor(fs: FsAdapter, forkDir: string): Promise<ForkDescriptor | null> {
+  try {
+    return parseForkDescriptor(await fs.readText(`${forkDir}/${FORK_BASE_FILENAME}`));
+  } catch {
+    return null;
+  }
+}

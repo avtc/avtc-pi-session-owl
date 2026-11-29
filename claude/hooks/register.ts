@@ -67,7 +67,7 @@ import type { TimelineEvent } from "../host/conflicts/timeline.js";
 import { parseTimelines } from "../host/conflicts/timeline.js";
 import { evictResidentConversation, getCore, reloadCoreFor } from "../host/core-instances.js";
 import * as bridge from "../host/engine-bridge.js";
-import { forkStepForRow, releaseAllForks } from "../host/fork/registry.js";
+import { forkStepForRow, releaseAllForks, releaseFork } from "../host/fork/registry.js";
 import { installYieldLane } from "../host/graph/regex-sandbox.js";
 import { mergePaneKeybindings } from "../host/keys/pane-bindings.js";
 import { initLogConsumer } from "../host/log/consumer.js";
@@ -1400,6 +1400,7 @@ async function onSessionAppend($: any, e: AnyEvent, next: Next) {
             after: (ms, fn) => {
               bridge.currentServices().clockAfter(ms, fn);
             },
+            now: () => Date.now(),
           });
         }
         const captured = captureAppend(
@@ -2748,6 +2749,8 @@ async function onClassicSubagentStop(_$: any, e: AnyEvent, next: Next) {
       try {
         await awaitIdle(key);
         evictResidentConversation(key);
+        // a fork's base goes with its resident state (a resume restores it)
+        releaseFork(key);
       } catch (cause) {
         diag(`subagent handoff: eviction failed key=${key} cause=${String(cause)}`);
       }
