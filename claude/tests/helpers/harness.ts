@@ -109,8 +109,23 @@ export function createHarness() {
   // agent-initiated compaction's fire + continuation)
   const sessionCompacts: Array<{ instructions?: string }> = [];
   const promptSubmits: Array<{ text: string }> = [];
+  // the host-held session values ($.state): they outlive a fresh copy of the
+  // plugin's module state, exactly as the engine keeps them across a reload
+  const stateValues = new Map<string, { value: unknown; version: number }>();
+  // what $.session.id() / $.session.info() answer (the engine's own view of
+  // the session, independent of any hook envelope)
+  let sessionIdentity = { id: "harness-session", transcriptPath: "" };
   const $ = {
     fs: fsNoun,
+    state: {
+      get: async (ref: { plugin: string; key: string }) =>
+        stateValues.get(`${ref.plugin}/${ref.key}`) ?? { value: undefined, version: 0 },
+      set: async (ref: { plugin: string; key: string }, value: unknown) => {
+        const version = (stateValues.get(`${ref.plugin}/${ref.key}`)?.version ?? 0) + 1;
+        stateValues.set(`${ref.plugin}/${ref.key}`, { value, version });
+        return { isSet: true, version };
+      },
+    },
     env: {
       get: async (name: string) => env.get(name),
       set: async (name: string, value: string) => env.set(name, value),
@@ -240,6 +255,8 @@ export function createHarness() {
       },
     },
     session: {
+      id: async () => sessionIdentity.id,
+      info: async () => ({ transcriptPath: sessionIdentity.transcriptPath }),
       compact: async (input?: { instructions?: string }) => {
         sessionCompacts.push(input ?? {});
         return { messages: [] };
@@ -462,6 +479,13 @@ export function createHarness() {
       set(messages: unknown[], rows?: Array<{ uuid?: string }>) {
         sessionApiMessages = messages;
         sessionRows = rows ?? [];
+      },
+    },
+    /** The host-held $.state values (survive a module-state reset). */
+    stateValues,
+    sessionIdentityApi: {
+      set(id: string, transcriptPath: string) {
+        sessionIdentity = { id, transcriptPath };
       },
     },
     sessionModelApi: {

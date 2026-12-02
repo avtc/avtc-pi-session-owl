@@ -58,6 +58,23 @@ const ZERO_USAGE: WidgetSnapshot["usage"] = {
 };
 const NO_IN_FLIGHT = 0;
 
+/** How often a publish whose only change is the streaming token counter
+ *  reaches the log. */
+const TOKEN_ONLY_LOG_INTERVAL_MS = 60_000;
+/** The streaming token counter's segment ("2.5k tok"). */
+const STREAMING_TOKENS_SEGMENT = /^\S+ tok$/;
+const STREAMING_TOKENS_MASK = "… tok";
+
+/** A published line with the streaming token counter masked: two publishes
+ *  of one shape differ in that counter alone. A text-only publish (no
+ *  segments) is its own shape. */
+function publishShape(line: string | null, segments: readonly StoredSegment[] | null): string {
+  if (line === null || segments === null) return String(line);
+  return segments
+    .map((segment) => (STREAMING_TOKENS_SEGMENT.test(segment.text) ? STREAMING_TOKENS_MASK : segment.text))
+    .join("");
+}
+
 /** The bridge's injected surfaces (the wiring binds engine capsules; tests
  *  supply fakes). Everything $-touching stays behind these. */
 export interface TrackerBridgeDeps {
@@ -65,6 +82,10 @@ export interface TrackerBridgeDeps {
   getSettings: () => SessionOwlConfig;
   /** The conversation's live graph (post-pin). */
   getGraph: () => SessionOwlGraph;
+  /** Whether getGraph serves the loaded store yet (false before the first
+   *  pin: the graph is an empty placeholder, and the idle line draws
+   *  nothing rather than its zeros). */
+  graphReady: () => boolean;
   /** Resolves the background agent's context window for its model id
    *  (pi: the model registry; null when unknown). */
   resolveContextWindow: (modelId: string | null) => number | null;
@@ -144,7 +165,7 @@ export function createWidgetBridge(deps: TrackerBridgeDeps): WidgetBridge {
   // in-process subagent loop's bridge never takes the line store's idle
   // seat — the newest binding would otherwise serve the subagent's counts
   if (deps.scope === "main") {
-    setIdleProvider(() => formatIdleSegments(snapshot()));
+    setIdleProvider(() => (deps.graphReady() ? formatIdleSegments(snapshot()) : null));
     setIdleLineErrorSink((err) =>
       deps.log(`widget idle line failed — the segment is skipped: ${err instanceof Error ? err.message : String(err)}`),
     );
@@ -207,6 +228,27 @@ export function createWidgetBridge(deps: TrackerBridgeDeps): WidgetBridge {
 
   // --- the publish (transition → band store + status fallback) -----------
 
+  // The publish log records line CHANGES only: a stream re-renders the same
+  // line several times a second, and logging every repeat floods the shared
+  // log ring (two live sessions push each other's history out within the
+  // hour). A change confined to the streaming token counter is logged at
+  // most once per TOKEN_ONLY_LOG_INTERVAL_MS. The dispatch itself still runs
+  // on every publish.
+  let lastPublishLog: string | null = null;
+  let lastPublishShape: string | null = null;
+  let lastPublishAt = 0;
+  const logPublish = (kind: string, line: string | null, segments: readonly StoredSegment[] | null): void => {
+    const message = `widget: ${kind} — ${line}`;
+    if (message === lastPublishLog) return;
+    const shape = `${kind}\u0000${publishShape(line, segments)}`;
+    const now = Date.now();
+    if (shape === lastPublishShape && now - lastPublishAt < TOKEN_ONLY_LOG_INTERVAL_MS) return;
+    lastPublishLog = message;
+    lastPublishShape = shape;
+    lastPublishAt = now;
+    deps.log(message);
+  };
+
   const issue = (line: string | null, segments: readonly StoredSegment[] | null = null): void => {
     if (deps.scope !== "main") {
       // one band channel, main's alone: a background loop reports here only
@@ -232,15 +274,15 @@ export function createWidgetBridge(deps: TrackerBridgeDeps): WidgetBridge {
           // clear the pin or it double-draws under the band forever
           deps.uiStatus(undefined);
           deps.uiInvalidate();
-          deps.log(`widget: band publish — ${line}`);
+          logPublish("band publish", line, segments);
           return;
         }
         if (fallback) {
           deps.uiStatus(line ?? undefined);
-          deps.log(`widget: status fallback publish — ${line}`);
+          logPublish("status fallback publish", line, segments);
           return;
         }
-        if (line !== null) deps.log(`widget: no band or status surface — ${line}`);
+        if (line !== null) logPublish("no band or status surface", line, segments);
       } catch (err) {
         deps.log(`widget: surface dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
       }

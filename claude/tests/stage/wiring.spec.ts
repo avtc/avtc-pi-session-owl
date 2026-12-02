@@ -326,8 +326,9 @@ describe("stage wiring — registration + hooks", () => {
     });
     expect(run.dump.outputRows).toHaveLength(1);
     // and nothing landed in the session mirror files for that row
-    // (toEqual — a stray path prints itself on failure)
-    expect(h.fsPaths().filter((p: string) => /m\d+-/.test(p))).toEqual([]);
+    // (toEqual — a stray path prints itself on failure; the file NAME is
+    // matched: a timeline tag such as "mx609lm0-…" carries "m0-" too)
+    expect(h.fsPaths().filter((p: string) => /\/m\d+-[^/]*\.jsonl$/.test(p))).toEqual([]);
     runs.completeStageRun("ag-dump");
     bridge.forgetSpawn("ag-dump");
   });

@@ -25,6 +25,8 @@ interface Rig {
   setSurfaces: (s: readonly string[]) => void;
   setPaused: (v: boolean) => void;
   setBlocked: (c: string | null) => void;
+  /** Whether the graph seam serves the loaded store (false: the binding never pinned). */
+  setGraphReady: (v: boolean) => void;
   /** The bridge rig's own graph (seed fixtures through THIS one). */
   graph: SessionOwlGraph;
 }
@@ -56,9 +58,11 @@ async function makeBridge(
   let surfaces: readonly string[] = ["terminal"];
   let paused = false;
   let blockedCommand: string | null = null;
+  let graphReady = true;
   const deps: TrackerBridgeDeps = {
     getSettings: () => ({ ...settings }),
     getGraph: () => rig.core.store.getGraphStore().graph,
+    graphReady: () => graphReady,
     resolveContextWindow: () => 200000,
     theme: THEME,
     width: () => 100,
@@ -93,9 +97,22 @@ async function makeBridge(
     setSurfaces: (s) => (surfaces = s),
     setPaused: (v) => (paused = v),
     setBlocked: (c) => (blockedCommand = c),
+    setGraphReady: (v) => (graphReady = v),
     graph,
   };
 }
+
+describe("the idle line waits for the loaded store", () => {
+  test("before the binding's first pin the idle line draws nothing — never the placeholder's zeros", async () => {
+    const rig = await makeBridge("idle-unpinned");
+    rig.setGraphReady(false);
+    expect(idleSegments()).toBeNull();
+    rig.setGraphReady(true);
+    const segments = idleSegments();
+    expect(segments).not.toBeNull();
+    expect((segments ?? []).map((s) => s.text).join("")).toContain("🦉");
+  });
+});
 
 describe("the idle line's seat — MAIN-only (an in-process subagent bridge never takes it)", () => {
   test("an agent-scope bridge does not register the idle provider; main does", async () => {
@@ -320,6 +337,92 @@ describe("the publish dispatch", () => {
     expect(dispatch.invalidate).toBe(1);
   });
 
+  test("the band publish logs a line once — repeats still redraw but stay out of the log", async () => {
+    const { bridge, dispatch } = await makeBridge("w-log-dedupe");
+    const flush = (bridge as unknown as { flush: () => Promise<void> }).flush;
+    bridge.startStage("observe", { pass: 1 });
+    bridge.renderNow();
+    await flush();
+    bridge.renderNow();
+    await flush();
+    bridge.renderNow();
+    await flush();
+    const publishes = () => dispatch.logged.filter((m) => m.startsWith("widget: band publish — "));
+    expect(dispatch.invalidate).toBe(3); // every publish still redraws the band
+    expect(publishes()).toHaveLength(1);
+    // a changed line is logged again
+    bridge.setBatch(1, 2);
+    bridge.renderNow();
+    await flush();
+    expect(publishes()).toHaveLength(2);
+    expect(publishes()[1]).not.toBe(publishes()[0]);
+    // a hide and a re-show of the same line are both changes
+    bridge.endStage();
+    await flush();
+    bridge.startStage("observe", { pass: 1 });
+    bridge.setBatch(1, 2);
+    bridge.renderNow();
+    await flush();
+    expect(publishes()).toHaveLength(4);
+    expect(publishes()[2]).toBe("widget: band publish — null");
+    expect(publishes()[3]).toBe(publishes()[1]);
+  });
+
+  test("a change in the streaming token counter alone reaches the log at most once a minute", async () => {
+    const { bridge, dispatch } = await makeBridge("w-log-tok-throttle");
+    const flush = (bridge as unknown as { flush: () => Promise<void> }).flush;
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const stream = async (chars: number, at: number) => {
+        now = at;
+        bridge.onEvent({
+          type: "message_update",
+          assistantMessageEvent: { type: "text_delta", delta: "x".repeat(chars) },
+        } as never);
+        bridge.renderNow();
+        await flush();
+      };
+      const publishes = () => dispatch.logged.filter((m) => m.startsWith("widget: band publish — "));
+      bridge.startStage("observe", { pass: 1 });
+      bridge.onEvent({ type: "message_start" } as never); // the leading render publishes "0 tok"
+      await flush();
+      expect(publishes()).toHaveLength(1);
+      expect(publishes()[0]).toContain(" 0 tok");
+      // the counter moves within the minute: the band redraws, the log stays
+      await stream(40, 1_001_000);
+      await stream(40, 1_059_000);
+      expect(widgetLine()).toContain("20 tok");
+      expect(publishes()).toHaveLength(1);
+      // a minute after the last logged line the counter is logged again
+      await stream(40, 1_060_000);
+      expect(publishes()).toHaveLength(2);
+      expect(publishes()[1]).toContain("30 tok");
+      // any other change is logged at once, the counter riding along
+      await stream(40, 1_061_000);
+      bridge.setBatch(1, 2);
+      bridge.renderNow();
+      await flush();
+      expect(publishes()).toHaveLength(3);
+      expect(publishes()[2]).toContain("40 tok");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("the status fallback publish logs a repeated line once while re-pinning it every time", async () => {
+    const { bridge, dispatch, setSurfaces } = await makeBridge("w-log-dedupe-fallback");
+    const flush = (bridge as unknown as { flush: () => Promise<void> }).flush;
+    setSurfaces(["mobile"]);
+    bridge.startStage("observe", { pass: 1 });
+    bridge.renderNow();
+    await flush();
+    bridge.renderNow();
+    await flush();
+    expect(dispatch.status).toHaveLength(2);
+    expect(dispatch.logged.filter((m) => m.startsWith("widget: status fallback publish — "))).toHaveLength(1);
+  });
+
   test("the neither-surface degrade log carries the line text", async () => {
     const { bridge, dispatch, setSurfaces } = await makeBridge("w-logline");
     setSurfaces([]);
@@ -339,6 +442,7 @@ describe("the publish dispatch", () => {
     const bridge = createWidgetBridge({
       getSettings: () => DEFAULT_CONFIG,
       getGraph: () => base.core.store.getGraphStore().graph,
+      graphReady: () => true,
       resolveContextWindow: () => null,
       theme: THEME,
       width: () => 100,
@@ -399,6 +503,7 @@ describe("the pause swap", () => {
     const bridge = createWidgetBridge({
       getSettings: () => DEFAULT_CONFIG,
       getGraph: () => base.core.store.getGraphStore().graph,
+      graphReady: () => true,
       resolveContextWindow: () => null,
       theme: THEME,
       width: () => 60,

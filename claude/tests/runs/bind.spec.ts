@@ -27,8 +27,13 @@ import {
 } from "../../host/settings/consumer.js";
 import { loadStoreState } from "../../host/start/backfill.js";
 import * as state from "../../host/state.js";
-import { flushSessionStorage, getSessionStorage, releaseSessionStorage } from "../../host/storage/session-storage.js";
-import { _resetWidgetLine, widgetLine } from "../../host/widget/line-store.js";
+import {
+  announceBootPreparing,
+  flushSessionStorage,
+  getSessionStorage,
+  releaseSessionStorage,
+} from "../../host/storage/session-storage.js";
+import { _resetWidgetLine, consumeIdleRefresh, idleSegments, widgetLine } from "../../host/widget/line-store.js";
 
 function claudeRow(uuid: string, parentUuid: string | null, text: string): Record<string, unknown> {
   return {
@@ -403,6 +408,80 @@ describe("conversation binding — the runtime assembly", () => {
     binding.reprepareStore();
     await binding.pinCore();
     expect(binding.branch().map((e) => e.id)).toEqual(["s1"]);
+  });
+
+  describe("a binding created while the session start loads the store", () => {
+    const trow = (uuid: string, parentUuid: string | null, ts: string, text: string) =>
+      JSON.stringify({
+        uuid,
+        parentUuid,
+        type: "user",
+        timestamp: ts,
+        message: { role: "user", content: [{ type: "text", text }] },
+      });
+    /** The start lane's fold over a one-row transcript, done before the
+     *  binding exists; transcript reads after it are counted. */
+    const bootFold = async (sessionId: string) => {
+      const transcript = `/cfg/t-${sessionId}.jsonl`;
+      files.set(transcript, `${trow("s1", null, "2026-11-01T10:00:00.000Z", "one")}${"\n"}`);
+      state.setCurrentTranscriptPath(transcript);
+      const storage = getSessionStorage(sessionId, sessionId, null);
+      const loaded = await loadStoreState(storage.mirror, storage.ledger, {
+        sessionId,
+        fs: storage.fs,
+        transcriptPath: transcript,
+      });
+      const reads = { count: 0 };
+      const get = files.get.bind(files);
+      files.get = (k: string) => {
+        if (k === transcript) reads.count += 1;
+        return get(k);
+      };
+      return { storage, prepared: loaded.prepared, reads };
+    };
+
+    test("joins the start's load instead of folding the store a second time", async () => {
+      const { storage, prepared, reads } = await bootFold("sess-join");
+      const boot = announceBootPreparing(storage, "sess-join");
+      const binding = getBinding("sess-join", "sess-join", null); // its idle priming pins at once
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(reads.count).toBe(0); // the priming waits on the start's load
+      boot.settle(prepared);
+      await binding.pinCore();
+      expect(reads.count).toBe(0);
+      expect(binding.branch().map((e) => e.id)).toEqual(["s1"]);
+      expect(storage.sharedPrepared?.context).toBe(prepared);
+      expect(storage.bootPreparing).toBeNull();
+    });
+
+    test("derives its own store when the start ends without a load", async () => {
+      const { storage, reads } = await bootFold("sess-join-fail");
+      const boot = announceBootPreparing(storage, "sess-join-fail");
+      const binding = getBinding("sess-join-fail", "sess-join-fail", null);
+      boot.fail();
+      await binding.pinCore();
+      expect(reads.count).toBeGreaterThan(0); // the binding's own fold
+      expect(binding.branch().map((e) => e.id)).toEqual(["s1"]);
+      expect(storage.bootPreparing).toBeNull();
+    });
+
+    test("the idle line waits out a load longer than one pin's budget, then draws the loaded counts", async () => {
+      const { storage, prepared } = await bootFold("sess-slow");
+      const boot = announceBootPreparing(storage, "sess-slow");
+      vi.useFakeTimers();
+      try {
+        getBinding("sess-slow", "sess-slow", null);
+        // two pin budgets expire while the start still loads
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(consumeIdleRefresh()).toBe(false);
+        expect(idleSegments()).toBeNull(); // never the unpinned placeholder's zeros
+      } finally {
+        vi.useRealTimers();
+      }
+      boot.settle(prepared);
+      await vi.waitFor(() => expect(consumeIdleRefresh()).toBe(true));
+      expect(idleSegments()).not.toBeNull();
+    });
   });
 
   test("a resumed binding serves the conversation order, not the file order (multi-producer batches)", async () => {

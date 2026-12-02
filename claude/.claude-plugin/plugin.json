@@ -8,5 +8,6 @@
 	},
 	"dependencies": [
 		"session-owl-subagent-support"
-	]
+	],
+	"types": "./types/index.d.ts"
 }

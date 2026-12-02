@@ -124,7 +124,8 @@ export interface ConversationBinding {
    *  promise; the next pin sees the fresh state. */
   reprepareStore(): void;
   /** The pinned conversation's graph (the last pin's reference; the empty
-   *  graph before the first pin — the widget renders zeros, never throws). */
+   *  graph before the first pin — never throws; the band's idle line waits
+   *  for the first pin instead of drawing its zeros). */
   graph(): GraphShape;
   /** The pinned conversation's graph store singleton view. */
   graphStore(): GraphStore;
@@ -227,6 +228,16 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
       const parked = storage.sharedPrepared;
       if (parked !== null && parked !== undefined && parked.sessionId === sessionId) {
         return parked.context;
+      }
+      // the session start's load still running: join it — the same fold
+      // started twice doubles the resume time of a large session
+      const booting = storage.bootPreparing;
+      if (booting !== null && booting !== undefined && booting.sessionId === sessionId) {
+        try {
+          return await booting.promise;
+        } catch (err) {
+          log.info(`binding ${key}: the start ended without a load — deriving here: ${errText(err)}`);
+        }
       }
       // The session transcript is the MAIN loop's file, and every
       // transcript-driven seam below (the re-mirror, the artifact heal, the
@@ -508,6 +519,7 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
   const widget: WidgetBridge = createWidgetBridge({
     getSettings: settings,
     getGraph: () => pinnedGraph,
+    graphReady: () => pinnedStoreView !== null,
     resolveContextWindow: (modelId) => {
       if (modelId === null) return null;
       return windowFor(sessionId);
@@ -547,48 +559,43 @@ export function getBinding(key: string, sessionId: string, agentId: string | nul
   // (zeros for a fresh session, the persisted counts after a resume) and
   // asks the band for one re-render.
   if (agentId === null) {
-    void pinCore()
-      .then(() => {
-        requestIdleRefresh();
-        try {
-          services().uiInvalidate();
-        } catch (err) {
-          /* the bridge un-armed or the call is out of frame — the pending
-           *  flag rides the next in-frame render dispatch instead */
-          log.info(`widget invalidate skipped (bridge un-armed / out of frame): ${errText(err)}`);
-        }
-      })
-      .catch((err: unknown) => {
-        // the session ended while the store loaded: nothing to prime
-        if (err instanceof state.SupersededError) {
-          log.info(`widget: ${err.message}`);
-          return;
-        }
-        // the fold's own failure reporting covers the storage side; this
-        // names the priming loss where it was seen (the bare mark staying)
-        log.warn(`widget: idle priming failed: ${errText(err)}`);
-        // a priming that raced the still-loading store must not lose the
-        // idle line for the whole session: the memoized load settles later,
-        // and the re-prime lands with the loaded counts
-        if (err instanceof StoreLoadingError) {
-          void pinCore()
-            .then(() => {
-              requestIdleRefresh();
-              try {
-                services().uiInvalidate();
-              } catch {
-                /* the next in-frame render dispatch carries the flag */
-              }
-            })
-            .catch((retryErr: unknown) => {
-              if (retryErr instanceof state.SupersededError) {
-                log.info(`widget: ${retryErr.message}`);
-                return;
-              }
-              log.warn(`widget: idle re-priming failed: ${errText(retryErr)}`);
-            });
-        }
-      });
+    let waitLogged = false;
+    const primeIdleLine = (): void => {
+      void pinCore()
+        .then(() => {
+          requestIdleRefresh();
+          try {
+            services().uiInvalidate();
+          } catch (err) {
+            /* the bridge un-armed or the call is out of frame — the pending
+             *  flag rides the next in-frame render dispatch instead */
+            log.info(`widget invalidate skipped (bridge un-armed / out of frame): ${errText(err)}`);
+          }
+        })
+        .catch((err: unknown) => {
+          // the session ended while the store loaded: nothing to prime
+          if (err instanceof state.SupersededError) {
+            log.info(`widget: ${err.message}`);
+            return;
+          }
+          // a large session loads for longer than one pin's budget: every
+          // retry joins the same memoized load (no second fold), and the
+          // first pin after it lands primes the line with the loaded counts
+          if (err instanceof StoreLoadingError && live()) {
+            if (!waitLogged) {
+              waitLogged = true;
+              log.info("widget: idle priming waits for the store load");
+            }
+            primeIdleLine();
+            return;
+          }
+          // the fold's own failure reporting covers the storage side; this
+          // names the priming loss where it was seen (the band draws no idle
+          // line until a later pin)
+          log.warn(`widget: idle priming failed: ${errText(err)}`);
+        });
+    };
+    primeIdleLine();
   }
 
   const triggerRuns: TriggerRuns = {

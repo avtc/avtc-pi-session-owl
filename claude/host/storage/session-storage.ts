@@ -37,6 +37,55 @@ export interface SessionStorage {
    * the stamp key: a session switch or resume gets a NEW storage set, so
    * the stamp never outlives its conversation. */
   sharedPrepared?: { context: PreparedContext; sessionId: string } | null;
+  /** The session start's load while it runs: the start announces it before
+   *  anything can ask for the store, so a binding that needs the store
+   *  meanwhile awaits this derivation instead of folding the same files a
+   *  second time. Rejects when the start ends without one (the binding then
+   *  derives its own); cleared once settled. */
+  bootPreparing?: { promise: Promise<PreparedContext>; sessionId: string } | null;
+}
+
+/** The session start's announced load: `settle` hands its prepared state
+ *  over (stamped as the shared state), `fail` releases the waiters to derive
+ *  their own. Only the first call counts. */
+export interface BootPreparing {
+  settle(context: PreparedContext): void;
+  fail(): void;
+}
+
+/** Announce the session start's load on the storage set (see bootPreparing). */
+export function announceBootPreparing(storage: SessionStorage, sessionId: string): BootPreparing {
+  let resolve: (context: PreparedContext) => void = () => {};
+  let reject: (err: Error) => void = () => {};
+  const promise = new Promise<PreparedContext>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  // a start that fails with nobody waiting must not raise an unhandled rejection
+  promise.catch((err: unknown) => {
+    log.info(`session ${sessionId}: the start's store load was released without a result: ${errText(err)}`);
+  });
+  const slot = { promise, sessionId };
+  storage.bootPreparing = slot;
+  let settled = false;
+  const clear = (): void => {
+    if (storage.bootPreparing === slot) storage.bootPreparing = null;
+  };
+  return {
+    settle(context) {
+      if (settled) return;
+      settled = true;
+      storage.sharedPrepared = { context, sessionId };
+      clear();
+      resolve(context);
+    },
+    fail() {
+      if (settled) return;
+      settled = true;
+      clear();
+      reject(new Error("the session start ended without a store load"));
+    },
+  };
 }
 
 const instances = new Map<string, SessionStorage>();
@@ -113,6 +162,7 @@ export function getSessionStorage(key: string, sessionId: string, agentId: strin
     producerId: producer,
     runAnchor: { current: null },
     sharedPrepared: null,
+    bootPreparing: null,
   };
   instances.set(key, set);
   return set;

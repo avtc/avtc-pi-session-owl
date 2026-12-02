@@ -129,6 +129,8 @@ const OWL_LOADING_LINE = "🦉 loading memory — please wait before you proceed
 import { warmDetailsCache } from "../host/start/warm-details.js";
 import * as state from "../host/state.js";
 import {
+  announceBootPreparing,
+  type BootPreparing,
   flushAllSessionStorage,
   flushSessionStorage,
   getSessionStorage,
@@ -140,7 +142,7 @@ import { contextTokensFor, recordMeasure, seedWindow } from "../host/triggers/co
 import { onStepBoundary, onTurnCompleteBoundary } from "../host/triggers/eval.js";
 import { abortActiveFor, abortAllForSessionEnd, awaitIdle } from "../host/triggers/run-locks.js";
 import { composeBand, decideBand } from "../host/widget/band.js";
-import { consumeIdleRefresh } from "../host/widget/line-store.js";
+import { consumeIdleRefresh, requestIdleRefresh } from "../host/widget/line-store.js";
 import { formatPauseLine } from "../host/widget/pause-line.js";
 import { buildPaneTree } from "../node_modules/avtc-claude-settings-ui/dist/index.js";
 
@@ -587,7 +589,47 @@ async function onSessionStart($: any, e: AnyEvent, next: Next) {
     // names the plugin; the session continues without our surfaces
     report("registration failed", err);
   }
+  await resumeFreshCopy($, e);
   return next(e);
+}
+
+/** A fresh copy of the plugin inside a running session — the hooks worker
+ *  was respawned, or the plugin reloaded — hears session.start alone: the
+ *  engine raises no classic.SessionStart for it, and every session binding
+ *  (storage, capture, the file log, the readiness latch) is made there.
+ *  The bound-session marker in $.state outlives the copy and tells it apart
+ *  from the process's first start, where classic.SessionStart follows. The
+ *  copy then runs the session start as a resume, on the timer lane (a large
+ *  session's load outlasts any hook budget). */
+async function resumeFreshCopy($: any, e: AnyEvent): Promise<void> {
+  if (state.getCurrentSession() !== null) return;
+  let sessionId: unknown;
+  let transcriptPath: unknown;
+  try {
+    const bound = (await $.state.get({ plugin: "session-owl", key: "boundSession" })) as { value?: unknown } | null;
+    if (typeof bound?.value !== "string" || bound.value === "") return; // the process's first start
+    sessionId = await $.session.id();
+    transcriptPath = ((await $.session.info()) as { transcriptPath?: unknown } | null)?.transcriptPath;
+  } catch (err) {
+    diag(`fresh-copy resume probe failed: ${errText(err)}`);
+    return;
+  }
+  if (typeof sessionId !== "string" || sessionId === "") return;
+  const envelope = {
+    source: "resume",
+    session_id: sessionId,
+    transcript_path: typeof transcriptPath === "string" ? transcriptPath : "",
+    cwd: e != null && typeof e.cwd === "string" ? e.cwd : "",
+  };
+  try {
+    $.clock.after(0, () => {
+      // a classic start that arrived meanwhile owns the session
+      if (state.getCurrentSession() !== null) return;
+      void onClassicSessionStart($, envelope, (event: unknown) => event);
+    });
+  } catch (err) {
+    diag(`fresh-copy resume scheduling failed: ${errText(err)}`);
+  }
 }
 
 // --- the conflict activation (once per process) ---------------------------------------
@@ -659,6 +701,9 @@ async function onClassicSessionStart($: any, e: AnyEvent, next: Next) {
   // released by the failure catch below when a start dies before the
   // warm is ever scheduled (nothing else would clear the gate)
   let warmGateArmed = false;
+  // the start's announced store load: settled with the backfill's prepared
+  // state, failed by the catch below when the start ends without one
+  let bootPreparing: BootPreparing | null = null;
   // this start's liveness, opened once the envelope names a session: a
   // session end or a newer start between the awaits below abandons it
   let startLive: () => boolean = () => true;
@@ -848,6 +893,13 @@ async function onClassicSessionStart($: any, e: AnyEvent, next: Next) {
       // outlives the opening one (turns, compaction and recall would each
       // have created this same instance on first use).
       ensureLive();
+      // The start's own store load is announced before the binding exists:
+      // the binding's first pin joins that load instead of folding the same
+      // files a second time alongside it.
+      bootPreparing = announceBootPreparing(
+        getSessionStorage(state.conversationKey(e.session_id, null), e.session_id, null),
+        e.session_id,
+      );
       void getBinding(e.session_id, e.session_id, null);
       // Branch/fork lineage: under this new id the engine
       // copied a /branch or /fork's TRANSCRIPT (the first row's
@@ -876,6 +928,14 @@ async function onClassicSessionStart($: any, e: AnyEvent, next: Next) {
       await $.fs.write(state.sessionMarkerPath(e.session_id), state.sessionMarkerJson(e.session_id, e.transcript_path));
       ensureLive();
       state.setCurrentSession(e.session_id);
+      // The bound-session marker lives with the host, not this copy of the
+      // plugin: a fresh copy inside this running session (a respawned hooks
+      // worker, a reload) hears session.start alone and resumes from it.
+      try {
+        await $.state.set({ plugin: "session-owl", key: "boundSession" }, e.session_id);
+      } catch (err) {
+        diag(`bound-session marker write failed: ${errText(err)}`);
+      }
       state.setCurrentTranscriptPath(typeof e.transcript_path === "string" ? e.transcript_path : null);
       state.ensureConversation(e.session_id, null);
       // The engine's live session model — `$.session.model()` answers the
@@ -1052,6 +1112,9 @@ async function onClassicSessionStart($: any, e: AnyEvent, next: Next) {
       })
         .then((backfillResult) => {
           ensureLive();
+          // the store is loaded: a binding waiting on the start's load
+          // serves it from here (the warm below re-stamps the same state)
+          bootPreparing?.settle(backfillResult.prepared);
           // the blocked-backlog note for /owl-status (the ladder's rung 2 hint
           // " + EM + " the exact manual command, cleared on every clean start)
           state.setBootstrapBlockedCommand(
@@ -1123,7 +1186,19 @@ async function onClassicSessionStart($: any, e: AnyEvent, next: Next) {
                     );
                   } finally {
                     if (startLive()) {
+                      // the band's idle line reads the main conversation's
+                      // binding: pin it over the loaded store BEFORE the latch
+                      // releases, so the first frame past the loading line
+                      // draws the loaded counts
+                      try {
+                        await getBinding(e.session_id, e.session_id, null).pinCore();
+                      } catch (err) {
+                        log.info(`readiness: the binding pin before release failed: ${errText(err)}`);
+                      }
+                    }
+                    if (startLive()) {
                       markDetailsWarmDone();
+                      requestIdleRefresh();
                       try {
                         $.ui.invalidate("ui.render");
                       } catch (err) {
@@ -1169,6 +1244,8 @@ async function onClassicSessionStart($: any, e: AnyEvent, next: Next) {
       }
     }
   } catch (err) {
+    // a binding waiting on the start's load derives its own instead
+    bootPreparing?.fail();
     if (startLive()) {
       if (warmGateArmed) markDetailsWarmDone();
       report("session bootstrap failed", err);

@@ -1342,6 +1342,60 @@ describe("handback channel — no interception (the platform routes spawned agen
     expect(remat.matchRematRow("boundary-remat", row("kept"))).toBe(null); // expectation gone
   });
 
+  test("the loading line gives way to an idle line already served from the loaded store", async () => {
+    const readiness = await import("../host/start/readiness.js");
+    const lineStore = await import("../host/widget/line-store.js");
+    await h.load();
+    await h.dispatch("classic.SessionStart", {
+      source: "startup",
+      session_id: "sess-ready-line",
+      transcript_path: "/cfg/projects/p/sess-ready-line.jsonl",
+      cwd: "/w",
+    });
+    expect(readiness.detailsWarmPending()).toBe(true); // the warm runs on the timer lane
+    await vi.waitFor(() => expect(readiness.detailsWarmPending()).toBe(false));
+    // the first frame past the loading line draws the binding's pinned counts
+    expect(lineStore.idleSegments()).not.toBeNull();
+  });
+
+  describe("a fresh copy of the plugin inside a running session", () => {
+    const START = { cwd: "/w", surface: "terminal", isInteractive: true };
+
+    test("resumes the bound session from session.start — no classic start comes for it", async () => {
+      const readiness = await import("../host/start/readiness.js");
+      const st = await import("../host/state.js");
+      const { resetClaudeHostSingletons } = await import("./helpers/host-teardown.js");
+      await h.load();
+      h.sessionIdentityApi.set("sess-fresh-copy", "/cfg/projects/p/sess-fresh-copy.jsonl");
+      await h.dispatch("session.start", START);
+      await h.dispatch("classic.SessionStart", {
+        source: "startup",
+        session_id: "sess-fresh-copy",
+        transcript_path: "/cfg/projects/p/sess-fresh-copy.jsonl",
+        cwd: "/w",
+      });
+      await vi.waitFor(() => expect(readiness.detailsWarmPending()).toBe(false));
+      expect(h.stateValues.get("session-owl/boundSession")?.value).toBe("sess-fresh-copy");
+      // the hooks worker is lost: the fresh copy holds none of the module state
+      await resetClaudeHostSingletons();
+      expect(st.getCurrentSession()).toBeNull();
+      expect(readiness.detailsWarmPending()).toBe(true); // the copy's loading line
+      await h.dispatch("session.start", START);
+      await vi.waitFor(() => expect(st.getCurrentSession()).toBe("sess-fresh-copy"));
+      await vi.waitFor(() => expect(readiness.detailsWarmPending()).toBe(false));
+      expect(st.getCurrentTranscriptPath()).toBe("/cfg/projects/p/sess-fresh-copy.jsonl");
+    });
+
+    test("the process's first session.start leaves the session to the classic start", async () => {
+      const st = await import("../host/state.js");
+      await h.load();
+      h.sessionIdentityApi.set("sess-first-start", "/cfg/projects/p/sess-first-start.jsonl");
+      await h.dispatch("session.start", START);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(st.getCurrentSession()).toBeNull(); // nothing bound: no marker in $.state
+    });
+  });
+
   test("classic.SessionStart seeds the widget's window from $.session.usage() — denominator ready before any measure", async () => {
     await h.load();
     const { windowFor, _resetMeasureSnapshots } = await import("../host/triggers/context.js");
