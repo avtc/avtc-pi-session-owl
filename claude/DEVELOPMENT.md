@@ -65,11 +65,15 @@ release runbook.
   and `claude:sync-check` verifies byte-identity; without the siblings, the
   installed copies serve as-is and the checks pass on their presence.
 - A `--plugin-dir` plugin loads at process start; restart the CLI after
-  code changes (installed-plugin edits are cached by the engine). NEVER edit
-  the plugin tree while a session is live: the engine reloads the module on
-  file change and every armed in-memory state dies with the reload
-  (commands answer nothing, the widget stops, the settings pane reports
-  not-loaded) — run long test sessions against a stable copy of the tree.
+  code changes (installed-plugin edits are cached by the engine). Avoid
+  editing the plugin tree while a session is live: the engine reloads the
+  module on file change and every armed in-memory state dies with the
+  reload (in-flight stage runs, armed timers, the settings pane). The fresh
+  copy hears `session.start` alone — the engine raises no
+  `classic.SessionStart` for it — and resumes the session the
+  `$.state` marker `session-owl.boundSession` names (a full resume: the
+  store reloads behind the loading line). A lost hooks worker takes the same
+  path. Run long test sessions against a stable copy of the tree.
   (A healthy session keeps its hooks worker through compaction: the gate
   serves `await_stage` in ~9s slices so the worker's heartbeat never
   starves; live tree edits are the reload path that remains.)
