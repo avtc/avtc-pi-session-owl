@@ -124,6 +124,21 @@ describe("owl_compact fire at turn.complete", () => {
     expect(String((h.spawned.calls[0] as Record<string, unknown>).subagentType ?? "")).toContain("observe");
   });
 
+  test("a queued turn that took the boundary first defers the compaction to the next answered boundary", async () => {
+    await schedule();
+    h.rejectNextCompact("session-owl: $.session.compact: a turn is in flight; the conversation compacts between turns");
+    await h.dispatch("turn.complete", { reason: "answer", answer: "done", isAborted: false });
+    await settleTimers();
+    expect(h.sessionCompacts).toEqual([]);
+    expect(h.promptSubmits).toEqual([]);
+    expect(peekPendingCompact(SESSION)?.notes).toBe("the plan");
+    // the queued turn (a background task's notification) answers — its
+    // boundary fires the kept request, and the continuation follows
+    await h.dispatch("turn.complete", { reason: "answer", answer: "seen", isAborted: false });
+    await vi.waitFor(() => expect(h.sessionCompacts).toEqual([{ instructions: "the plan" }]));
+    await vi.waitFor(() => expect(h.promptSubmits.length).toBe(1), { timeout: 3000, interval: 25 });
+  });
+
   test.each(["aborted", "error", "refusal"])(
     "a turn that ended %s drops the request — no compaction, no continuation",
     async (reason) => {

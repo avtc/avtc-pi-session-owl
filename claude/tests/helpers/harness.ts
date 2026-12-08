@@ -109,6 +109,8 @@ export function createHarness() {
   // agent-initiated compaction's fire + continuation)
   const sessionCompacts: Array<{ instructions?: string }> = [];
   const promptSubmits: Array<{ text: string }> = [];
+  // the refusals the next compact calls throw, in order (none = it stands)
+  const compactRejections: string[] = [];
   // the host-held session values ($.state): they outlive a fresh copy of the
   // plugin's module state, exactly as the engine keeps them across a reload
   const stateValues = new Map<string, { value: unknown; version: number }>();
@@ -258,6 +260,8 @@ export function createHarness() {
       id: async () => sessionIdentity.id,
       info: async () => ({ transcriptPath: sessionIdentity.transcriptPath }),
       compact: async (input?: { instructions?: string }) => {
+        const refusal = compactRejections.shift();
+        if (refusal !== undefined) throw new Error(refusal);
         sessionCompacts.push(input ?? {});
         return { messages: [] };
       },
@@ -475,6 +479,10 @@ export function createHarness() {
     processRuns,
     sessionCompacts,
     promptSubmits,
+    /** Queue a refusal for the next $.session.compact call. */
+    rejectNextCompact: (message: string) => {
+      compactRejections.push(message);
+    },
     sessionApi: {
       set(messages: unknown[], rows?: Array<{ uuid?: string }>) {
         sessionApiMessages = messages;

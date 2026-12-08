@@ -47,7 +47,8 @@ export interface AgentCompactFireDeps {
   belowFloor: () => boolean;
   /** Whether a main-conversation turn started after the given timestamp —
    *  the user's steer owning the continuation (the follow-up then never
-   *  submits). */
+   *  submits), or a queued turn that took the boundary before the compact
+   *  call (the request then waits for the next boundary). */
   userTurnStartedSince: (ts: number) => boolean;
 }
 
@@ -86,6 +87,10 @@ export function serveOwlCompactCall(
   return { text: OWL_COMPACT_SCHEDULED_TEXT, error: false };
 }
 
+/** The engine's refusal of a compact call while a turn runs (the call
+ *  carries no error code — the message is the only mark). */
+const TURN_IN_FLIGHT_RE = /\ba turn (?:is in flight|runs)\b/i;
+
 /** The conversations whose fire is in flight (one fire at a time each). */
 const firing = new Set<string>();
 
@@ -107,7 +112,10 @@ export function clearAgentCompactFiringForSession(sessionId: string): void {
  *  The continuation prompt fires ONLY when the compaction stood: a veto
  *  (skip), a user abort, an unavailable service/provider, or any other
  *  failure ends the flow without a continuation — the session stays where
- *  the failure left it. Main conversation only: $.session.compact takes no
+ *  the failure left it. A turn that took the boundary first (a message
+ *  queued during the turn starts the next one before the deferred call
+ *  runs) keeps the request: the next main-conversation boundary fires it.
+ *  Main conversation only: $.session.compact takes no
  *  agentId (the serve refuses subagent loops). Returns true when this call
  *  scheduled the fire: the boundary's own background stages then stand
  *  aside — the compaction's gate observes the same rows, and a run started
@@ -124,6 +132,7 @@ export function firePendingAgentCompact(
     return false;
   }
   firing.add(key);
+  const boundaryAt = Date.now();
   deps.clockAfter(0, () => {
     void (async () => {
       let stood = false;
@@ -143,12 +152,17 @@ export function firePendingAgentCompact(
           stood = true;
         }
       } catch (err) {
-        // a user abort, an unavailable service/provider, a running turn —
-        // the compaction did not stand
-        deps.log(
-          `agent-initiated compaction rejected (no continuation): ${err instanceof Error ? err.message : String(err)} — clearing the pending request`,
-        );
-        clearPendingCompact(key);
+        const message = err instanceof Error ? err.message : String(err);
+        if (TURN_IN_FLIGHT_RE.test(message) || deps.userTurnStartedSince(boundaryAt)) {
+          // another turn took the boundary first — the request waits for
+          // the next one (the notes ride along unchanged)
+          deps.log(`agent-initiated compaction deferred to the next turn boundary: ${message}`);
+        } else {
+          // a user abort, an unavailable service/provider — the compaction
+          // did not stand
+          deps.log(`agent-initiated compaction rejected (no continuation): ${message} — clearing the pending request`);
+          clearPendingCompact(key);
+        }
       } finally {
         firing.delete(key);
       }

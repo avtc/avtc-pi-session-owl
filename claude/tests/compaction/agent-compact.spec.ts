@@ -132,12 +132,47 @@ describe("firePendingAgentCompact", () => {
     peekSet("fk3", "the plan");
     const deps = makeDeps();
     deps.sessionCompact = vi.fn(async () => {
-      throw new Error("a turn runs");
+      throw new Error("provider unavailable");
     });
     firePendingAgentCompact("fk3", on, deps);
     await vi.waitFor(() => expect(deps.log).toHaveBeenCalled());
     expect(deps.promptSubmit).not.toHaveBeenCalled();
     expect(peekPendingCompact("fk3")).toBeNull();
+  });
+
+  it.each([
+    "session-owl: $.session.compact: a turn is in flight; the conversation compacts between turns",
+    "a turn runs",
+  ])("a compact refused because a turn took the boundary (%s) keeps the request for the next boundary", async (msg) => {
+    peekSet("fk9", "the plan");
+    const deps = makeDeps();
+    deps.sessionCompact = vi.fn(async () => {
+      throw new Error(msg);
+    });
+    expect(firePendingAgentCompact("fk9", on, deps)).toBe(true);
+    await vi.waitFor(() => expect(deps.log).toHaveBeenCalled());
+    expect(deps.log.mock.calls[0]?.[0]).toMatch(/deferred to the next turn boundary/);
+    expect(deps.promptSubmit).not.toHaveBeenCalled();
+    expect(peekPendingCompact("fk9")?.notes).toBe("the plan");
+    // the next boundary fires the same request, and this time it stands
+    const next = makeDeps();
+    expect(firePendingAgentCompact("fk9", on, next)).toBe(true);
+    await vi.waitFor(() => expect(next.promptSubmit).toHaveBeenCalledTimes(1));
+    expect(next.sessionCompact).toHaveBeenCalledWith({ instructions: "the plan" });
+    clearPendingCompact("fk9");
+  });
+
+  it("a rejection after a main turn started past the boundary keeps the request (whatever the message)", async () => {
+    peekSet("fk10", "the plan");
+    const deps = makeDeps(false, { userTurnStartedSince: () => true });
+    deps.sessionCompact = vi.fn(async () => {
+      throw new Error("busy");
+    });
+    firePendingAgentCompact("fk10", on, deps);
+    await vi.waitFor(() => expect(deps.log).toHaveBeenCalled());
+    expect(deps.promptSubmit).not.toHaveBeenCalled();
+    expect(peekPendingCompact("fk10")?.notes).toBe("the plan");
+    clearPendingCompact("fk10");
   });
 
   it("a fire-time floor hit sends nothing and clears the stash", async () => {
