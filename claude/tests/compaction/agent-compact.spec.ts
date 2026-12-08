@@ -169,9 +169,22 @@ describe("firePendingAgentCompact", () => {
   it("drops the request when the setting flipped off after the call", () => {
     peekSet("fk4", "the plan");
     const deps = makeDeps();
-    firePendingAgentCompact("fk4", parseAgentCompactValue("off"), deps);
+    expect(firePendingAgentCompact("fk4", parseAgentCompactValue("off"), deps)).toBe(false);
     expect(deps.sessionCompact).not.toHaveBeenCalled();
     expect(peekPendingCompact("fk4")).toBeNull();
+  });
+
+  it("says whether this boundary scheduled a compaction (the boundary's own stages stand aside for it)", async () => {
+    expect(firePendingAgentCompact("fk8", on, makeDeps())).toBe(false); // nothing pending
+    peekSet("fk8", "the plan");
+    const parked: Array<() => void> = [];
+    const deps = { ...makeDeps(), clockAfter: vi.fn((_ms: number, cb: () => void) => parked.push(cb)) };
+    expect(firePendingAgentCompact("fk8", on, deps)).toBe(true); // scheduled
+    expect(firePendingAgentCompact("fk8", on, deps)).toBe(false); // already firing — no second fire
+    for (const cb of parked.splice(0)) cb();
+    await vi.waitFor(() => expect(deps.sessionCompact).toHaveBeenCalledTimes(1));
+    for (const cb of parked.splice(0)) cb(); // the continuation's deferral
+    clearPendingCompact("fk8");
   });
 });
 

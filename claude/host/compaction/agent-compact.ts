@@ -108,17 +108,20 @@ export function clearAgentCompactFiringForSession(sessionId: string): void {
  *  (skip), a user abort, an unavailable service/provider, or any other
  *  failure ends the flow without a continuation — the session stays where
  *  the failure left it. Main conversation only: $.session.compact takes no
- *  agentId (the serve refuses subagent loops). */
+ *  agentId (the serve refuses subagent loops). Returns true when this call
+ *  scheduled the fire: the boundary's own background stages then stand
+ *  aside — the compaction's gate observes the same rows, and a run started
+ *  here would only hold the lock the compaction is about to take. */
 export function firePendingAgentCompact(
   key: string,
   setting: ReturnType<typeof parseAgentCompactValue>,
   deps: AgentCompactFireDeps,
-): void {
+): boolean {
   const pending = peekPendingCompact(key);
-  if (pending === null) return;
+  if (pending === null) return false;
   if (setting.mode === "off" || firing.has(key)) {
     if (setting.mode === "off") clearPendingCompact(key);
-    return;
+    return false;
   }
   firing.add(key);
   deps.clockAfter(0, () => {
@@ -171,4 +174,5 @@ export function firePendingAgentCompact(
       });
     })();
   });
+  return true;
 }

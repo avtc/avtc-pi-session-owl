@@ -5,7 +5,8 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 // The compaction takeover — the session.compact gate, pi's hook ported to
 // the Claude event shape. Gate order (fixed): live pause predicate (conflict
 // self-restraint — hooks pass through) → enabled → the precompute branch →
-// cut computation at gate entry → acquireForCompaction → ensure-ready phases
+// cut computation at gate entry → the exclusive acquire (an in-flight run is
+// aborted and awaited inside the budget-free wrapper) → ensure-ready phases
 // (Observer catch-up over the frontier→cut gap with mid-catch-up Builder
 // folding, the Builder with its fast-path intact, the Selector when
 // selected-root; the live enabled switch re-checked between phases — a
@@ -14,9 +15,11 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 // + notify: the conversation stays exactly as it was and the next trigger
 // retries. Never throws; the lock releases in the finally.
 //
-// Port notes: the engine's compact input carries no abort signal (pi's hook
-// links one — here the compaction's own controller from the keyed lock is
-// the only signal). The kept tail is computed over the event's own messages
+// Port notes: the engine's compact input carries no abort signal; the
+// dispatch's own signal (the engine stopped waiting — the user cancelled, or
+// the hook budget ran out) stands the gate down when it lands before the
+// acquire and is forwarded into the compaction's own controller from the
+// keyed lock after it. The kept tail is computed over the event's own messages
 // (the engine's cut exists only for its own compactions); the entry-space
 // cut aligns by message-bearing branch position, falling back to the whole
 // branch when the views disagree (pi's cut-not-found rule).
@@ -39,7 +42,14 @@ import { ModelUnavailableError } from "../runs/seams.js";
 import { normalizeSummaryText, ownSummariesFor } from "../storage/summary-identity.js";
 import { contextTokensFor, makeTriggerCtx } from "../triggers/context.js";
 import { healedUnobserved } from "../triggers/eval.js";
-import { acquireForCompaction, acquireOrSkip } from "../triggers/run-locks.js";
+import {
+  abortAndAwaitIdle,
+  acquireForCompaction,
+  acquireOrSkip,
+  current,
+  inFlight,
+  type RunHandle,
+} from "../triggers/run-locks.js";
 import { buildSkip, buildTakeover, estimateTokensAfter, summaryMessage } from "./answer.js";
 import { computeKeptTail } from "./cut.js";
 import { ownCompactionFloorIndex, ownSummaryFloorIndex, ownSummaryIndices } from "./floor.js";
@@ -148,9 +158,16 @@ export interface CompactionHookDeps {
    *  hook-budget clock stays paused for the whole stage wait (the clock
    *  stops while any $ call of the hook is in flight; our own stage waits
    *  otherwise burn it — a long stage wait trips "ran past its 10s
-   *  budget"). Absent ⇒
-   *  the phases run inline (today's behavior). */
+   *  budget"). The exclusive acquire's wait for an in-flight background run
+   *  rides it too. Absent ⇒ the phases and the wait run inline. */
   viaToolCall?: <T>(work: () => Promise<T>) => Promise<T>;
+  /** The engine's dispatch signal for this compaction (absent when the
+   *  dispatch carries none). An abort means the engine stopped waiting for
+   *  the hook — the user cancelled, or the hook budget ran out and the
+   *  engine runs its own compaction. Landing before the acquire, it stands
+   *  the gate down (no stages, no snapshot); after it, it is forwarded into
+   *  the gate's own controller. */
+  dispatchSignal?: AbortSignal;
 }
 
 /** What the takeover decided: answer, veto, or pass through to the engine. */
@@ -199,9 +216,12 @@ export async function compactionTakeover(e: CompactEvent, deps: CompactionHookDe
     const firstKeptEntryId = entryIdForCut(deps.getBranch(), cut.firstKeptIndex, e.messages.length);
     const scope = { firstKeptEntryId };
 
-    // (5) the compaction-exclusive acquire: abort in-flight runs, await them
-    const handle = await acquireForCompaction(deps.key);
+    // (5) the compaction-exclusive acquire: abort the in-flight run, await
+    // its release under the budget-free wrapper, then hold the lock
+    const handle = await acquireCompactionLock(deps, log);
+    if (handle === null) return { kind: "pass" };
     const signal = handle.abortController.signal;
+    const unlinkDispatch = forwardDispatchAbort(deps.dispatchSignal, handle.abortController);
     // every record the run appends anchors at the fork base — the command
     // row itself is engine-volatile (a canceled /compact gets side-branched
     // when re-issued); set before the first phase, cleared on every exit
@@ -220,6 +240,7 @@ export async function compactionTakeover(e: CompactEvent, deps: CompactionHookDe
       const keptTail = cut.kept.filter((m) => !isPriorSummaryRow(m, ownSummariesFor(deps.getGraphStore())));
       return await runGate(deps, log, compactNotes, { kept: keptTail, scope, handle, signal });
     } finally {
+      unlinkDispatch();
       deps.endRunAnchor();
       handle.release();
     }
@@ -234,6 +255,47 @@ export async function compactionTakeover(e: CompactEvent, deps: CompactionHookDe
     }
     return skipFailed(deps, reason);
   }
+}
+
+/** The compaction-exclusive acquire. A background run holding the lock is
+ *  aborted and its release awaited INSIDE the budget-free wrapper: a stage
+ *  unwinds at its next step or chunk, which can take longer than the
+ *  dispatch's hook budget, and a wait on the hook's own time would let the
+ *  engine drop the dispatch and run its own compaction. Re-checked after
+ *  every wait (another run may take the lock in between); the final acquire
+ *  over an idle lock is synchronous. Null when the dispatch was aborted
+ *  before the gate held the lock — the engine is no longer waiting, and a
+ *  gate that ran on would observe, build and persist a snapshot for a
+ *  compaction that never lands. */
+async function acquireCompactionLock(deps: CompactionHookDeps, log: (m: string) => void): Promise<RunHandle | null> {
+  const dispatchAborted = (): boolean => deps.dispatchSignal?.aborted === true;
+  if (deps.viaToolCall !== undefined) {
+    while (inFlight(deps.key) && !dispatchAborted()) {
+      log(`compaction: waiting for the in-flight ${current(deps.key) ?? "background"} run to unwind`);
+      await deps.viaToolCall(() => abortAndAwaitIdle(deps.key));
+    }
+  }
+  if (dispatchAborted()) {
+    log("compaction: the dispatch was aborted before the gate acquired — standing down (no stages, no snapshot)");
+    return null;
+  }
+  const handle = await acquireForCompaction(deps.key);
+  if (dispatchAborted()) {
+    handle.release();
+    log("compaction: the dispatch was aborted before the gate acquired — standing down (no stages, no snapshot)");
+    return null;
+  }
+  return handle;
+}
+
+/** Forward a later dispatch abort into the gate's own controller (the
+ *  stages unwind at their next check); returns the unlink for the gate's
+ *  finally. */
+function forwardDispatchAbort(dispatch: AbortSignal | undefined, controller: AbortController): () => void {
+  if (dispatch === undefined) return () => {};
+  const forward = (): void => controller.abort();
+  dispatch.addEventListener("abort", forward, { once: true });
+  return () => dispatch.removeEventListener("abort", forward);
 }
 
 /** The ensure-ready gate body under the held lock: catch-up → Builder →
@@ -325,6 +387,10 @@ async function runGate(
 
   // render + snapshot — the pin holds the store steady across the cluster
   await deps.pinCore();
+  // the last abort check: everything from here to the persist is
+  // synchronous, and an aborted gate must not move the counter, the usage
+  // baseline or the snapshot for a compaction the engine never applies
+  if (held.signal.aborted) return cancelAborted(deps);
   const store = deps.getGraphStore();
   assertGraphStructure(store.graph, "encode snapshot"); // invalid ⇒ skip + notify, the last-good snapshot stays authoritative
   const touchedFiles = extractTouchedFiles(

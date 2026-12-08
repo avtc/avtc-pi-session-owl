@@ -320,6 +320,11 @@ export async function runStage(input: EngineStageRunInput): Promise<StageRunResu
   // turn.complete does, so the end stays relay-classified.
   const onAbort = () => abortRun(agentId, "signal");
   input.signal?.addEventListener("abort", onAbort, { once: true });
+  // An abort that landed while the spawn was in flight fired before this
+  // listener existed (a listener added to an already-aborted signal never
+  // runs): trip the flag now, or the agent runs its whole chunk while the
+  // aborting flow (a compaction's exclusive acquire) waits on it.
+  if (input.signal?.aborted === true) onAbort();
 
   let usageAccum: StageUsageLike = emptyUsage(0);
   let outputTokens = 0;

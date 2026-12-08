@@ -316,6 +316,29 @@ describe("runStage — abort", () => {
     expect(getStageRun("ag-a")).toBeUndefined();
   });
 
+  test("an abort that lands while the spawn is in flight still trips the run's abort flag", async () => {
+    clearAllStageRuns();
+    bridge.clearRouting();
+    const controller = new AbortController();
+    let resolveSpawn: (value: { model: string; agentId: string }) => void = () => {};
+    arm(
+      () =>
+        new Promise((resolve) => {
+          resolveSpawn = resolve;
+        }),
+    );
+    const p = runStage(baseInput({ signal: controller.signal }));
+    await settle(); // the pre-check passed; the spawn is pending
+    controller.abort(); // a compaction acquire aborts the run mid-spawn
+    resolveSpawn({ model: "m", agentId: "ag-mid" });
+    await settle();
+    // the relay reads this flag at the agent's first step and fabricates its end
+    expect(getStageRun("ag-mid")?.abortFlag).toBe(true);
+    expect(getStageRun("ag-mid")?.abortReason).toBe("signal");
+    bridge.routeAgentCompletion({ answer: "", isAborted: true, agentId: "ag-mid", usage: null });
+    expect((await p).aborted).toBe(true);
+  });
+
   test("the fabricated-stop marker rides the completion merge (marked BEFORE the archive)", async () => {
     clearAllStageRuns();
     bridge.clearRouting();

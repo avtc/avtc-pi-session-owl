@@ -77,6 +77,53 @@ describe("owl_compact fire at turn.complete", () => {
     await vi.waitFor(() => expect(h.sessionCompacts).toEqual([{ instructions: "the plan" }]));
   });
 
+  /** Rows that cross the observer threshold at the next boundary (the
+   *  boundary-trigger recipe: initial prompt, unobserved mass, a real round).
+   *  Unique ids per test: the boundary gate remembers the last assistant row
+   *  it fired on across harnesses. */
+  async function unobservedRound(tag: string): Promise<void> {
+    await h.dispatch("session.append", {
+      uuid: `${tag}1`,
+      parentUuid: null,
+      door: "prompt",
+      origin: { kind: "composer" },
+      message: { type: "user", content: [{ type: "text", text: "hello owl" }] },
+    });
+    await h.dispatch("session.append", {
+      uuid: `${tag}2`,
+      parentUuid: `${tag}1`,
+      door: "prompt",
+      origin: { kind: "composer" },
+      message: { type: "user", content: [{ type: "text", text: `remember ${"x".repeat(20000)}` }] },
+    });
+    await h.dispatch("session.append", {
+      uuid: `${tag}3`,
+      parentUuid: `${tag}2`,
+      door: "prompt",
+      origin: { kind: "composer" },
+      message: { type: "assistant", content: [{ type: "text", text: "noted" }] },
+    });
+    h.sessionApi.set([]);
+  }
+
+  test("the boundary that fires the compaction launches no background stage (the gate observes those rows)", async () => {
+    await unobservedRound("fire-");
+    await schedule();
+    await h.dispatch("turn.complete", { reason: "answer", answer: "done", isAborted: false });
+    await vi.waitFor(() => expect(h.sessionCompacts).toEqual([{ instructions: "the plan" }]));
+    await settleTimers();
+    // the harness's compact call runs no gate: any spawn here would be the
+    // boundary's own observer racing the compaction for the lock
+    expect(h.spawned.calls).toEqual([]);
+  });
+
+  test("the same boundary without a pending compaction launches the observer", async () => {
+    await unobservedRound("ctrl-");
+    await h.dispatch("turn.complete", { reason: "answer", answer: "done", isAborted: false });
+    await vi.waitFor(() => expect(h.spawned.calls.length).toBeGreaterThan(0), { timeout: 3000, interval: 25 });
+    expect(String((h.spawned.calls[0] as Record<string, unknown>).subagentType ?? "")).toContain("observe");
+  });
+
   test.each(["aborted", "error", "refusal"])(
     "a turn that ended %s drops the request — no compaction, no continuation",
     async (reason) => {

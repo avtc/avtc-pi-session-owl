@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { _setStaticHitsForTest, recomputePauseSet } from "../../host/conflicts/activation.js";
 import { recordLiveOutcome, resetWaveLiveHits } from "../../host/conflicts/channel-b.js";
+import { COMPACT_CLAIM_MS } from "../../host/conflicts/compact-claims.js";
 import { _resetConflictStateForTest, isConflictPaused } from "../../host/conflicts/pause.js";
 import { setOwlEnabled } from "../../host/state.js";
 import { createHarness } from "../helpers/harness.js";
@@ -160,11 +161,36 @@ describe("the conflict pause wiring — hit→pause and reload recovery", () => 
     expect(pausedNow()).toBe(false); // the claim was NOT spent on the old row
   });
 
-  test("the skip claim EXPIRES after 60s (an aged row is foreign again)", async () => {
+  test("a passed compaction whose native rows land minutes after the hook returned stays owl-known", async () => {
+    // the engine's own summarization of a large session runs AFTER owl's
+    // hook handed the event back — its rows arrive ~2 min later
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
     try {
       await h.dispatch("session.compact", { reason: "user" });
-      vi.setSystemTime(Date.now() + 61_000); // age past COMPACT_SKIP_CLAIM_MS
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+      await h.dispatch("session.append", { uuid: "late-native-row", door: "compaction", timestamp: Date.now() });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pausedNow()).toBe(false); // no false Channel C
+      const texts = (
+        await Promise.all(
+          h
+            .fsPaths()
+            .filter((p: string) => /session-owl\/sessions\/s-c\/timeline-[^/]+\.jsonl$/.test(p))
+            .map((p: string) => h.fsRead(p) as unknown as string),
+        )
+      ).join("\n");
+      expect(texts).toContain("late-native-row"); // adjudicated as owl-known
+      expect(texts).not.toContain('"t":"c-hit"');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("the skip claim EXPIRES one claim window after the hook returned (an aged row is foreign again)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    try {
+      await h.dispatch("session.compact", { reason: "user" });
+      vi.setSystemTime(Date.now() + COMPACT_CLAIM_MS + 1_000); // age past the claim window
       await h.dispatch("session.append", { uuid: "aged-row", door: "compaction", timestamp: Date.now() });
       await new Promise((r) => setTimeout(r, 20));
       expect(pausedNow()).toBe(true); // expired claim — the row hits
@@ -186,6 +212,45 @@ describe("the conflict pause wiring — hit→pause and reload recovery", () => 
       uses: { events: ["turn.start"] },
     });
     expect(pausedNow()).toBe(true); // static hits re-enumerate at process start only
+  });
+});
+
+describe("the start anchor — an earlier process's pause never closes this process's windows", () => {
+  afterEach(() => {
+    _resetConflictStateForTest();
+    resetWaveLiveHits();
+  });
+
+  test("a restarted, unpaused process records resume: Channel C is live again for the session", async () => {
+    _resetConflictStateForTest();
+    resetWaveLiveHits();
+    setOwlEnabled(true);
+    const h = createHarness();
+    await h.load();
+    h.env.set("CLAUDE_CONFIG_DIR", "/cfg");
+    // the previous process paused on a hit and died without a resume
+    const before = Date.now();
+    await h.fsWrite(
+      "/cfg/session-owl/sessions/s-r/timeline-deadproc.jsonl",
+      `${JSON.stringify({ t: "enable", at: before - 10_000 })}\n${JSON.stringify({ t: "pause", at: before - 5_000 })}\n`,
+    );
+    await h.dispatch("classic.SessionStart", {
+      session_id: "s-r",
+      cwd: "/w",
+      source: "resume",
+      transcript_path: "/t/s-r.jsonl",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pausedNow()).toBe(false); // the pause was runtime-only
+    const own = h
+      .fsPaths()
+      .filter((p: string) => /session-owl\/sessions\/s-r\/timeline-[^/]+\.jsonl$/.test(p) && !p.includes("deadproc"));
+    const ownText = (await Promise.all(own.map((p: string) => h.fsRead(p) as unknown as string))).join("\n");
+    expect(ownText).toContain('"t":"enable"');
+    expect(ownText).toContain('"t":"resume"');
+    // a foreign compaction row in this process is caught again
+    await h.dispatch("session.append", { uuid: "foreign-after-restart", door: "compaction", timestamp: Date.now() });
+    await vi.waitFor(() => expect(pausedNow()).toBe(true));
   });
 });
 
@@ -249,11 +314,11 @@ describe("compaction claim coverage — owl's OWN rows never hit Channel C", () 
     expect(texts).toContain("ans-row-2");
   });
 
-  test("the answer claim EXPIRES after 60s (a much-later row is foreign again)", async () => {
+  test("the answer claim EXPIRES one claim window after the verdict (a much-later row is foreign again)", async () => {
     await answeredSession();
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
     try {
-      vi.setSystemTime(Date.now() + 61_000); // age past the claim window
+      vi.setSystemTime(Date.now() + COMPACT_CLAIM_MS + 1_000); // age past the claim window
       await h.dispatch("session.append", { uuid: "aged-answer-row", door: "compaction", timestamp: Date.now() });
       await new Promise((r) => setTimeout(r, 20));
       expect(pausedNow()).toBe(true); // expired claim — the row hits

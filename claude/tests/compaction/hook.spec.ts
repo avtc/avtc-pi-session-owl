@@ -27,7 +27,7 @@ import { _resetCoreInstances } from "../../host/core-instances.js";
 import { ModelUnavailableError } from "../../host/runs/seams.js";
 import { noteOwnSummary } from "../../host/storage/summary-identity.js";
 import { _resetMeasureSnapshots, recordMeasure } from "../../host/triggers/context.js";
-import { _resetRunLocks, inFlight } from "../../host/triggers/run-locks.js";
+import { _resetRunLocks, acquireOrSkip, inFlight, type RunHandle } from "../../host/triggers/run-locks.js";
 
 // --- fixtures ----------------------------------------------------------------
 
@@ -574,6 +574,136 @@ describe("compaction takeover — the budget-free wait seam (viaToolCall)", () =
     };
     const outcome = await compactionTakeover(EVENT, deps);
     expect(outcome).toEqual({ kind: "pass" });
+  });
+});
+
+/** A background run holding the conversation's lock: on abort it unwinds
+ *  after `unwindMs` (a stage finishing its in-flight call), then releases. */
+function holdBackgroundRun(key: string, unwindMs: number): RunHandle {
+  const handle = acquireOrSkip(key, "observe");
+  if (handle === null) throw new Error("the lock was already held");
+  handle.abortController.signal.addEventListener("abort", () => setTimeout(() => handle.release(), unwindMs), {
+    once: true,
+  });
+  return handle;
+}
+
+describe("compaction takeover — the exclusive acquire (in-flight run + dispatch signal)", () => {
+  test("an in-flight run is aborted and awaited INSIDE the budget-free wrapper, then the gate answers", async () => {
+    recordMeasure("sess-c", { tokens: 50_000, window: 200_000 });
+    const h = makeHarness();
+    const background = holdBackgroundRun("sess-c", 20);
+    const wraps: Array<{ inFlightAtOpen: boolean; inFlightAtClose: boolean }> = [];
+    const deps = {
+      ...h.deps,
+      viaToolCall: async <T>(work: () => Promise<T>): Promise<T> => {
+        const inFlightAtOpen = inFlight("sess-c");
+        const out = await work();
+        wraps.push({ inFlightAtOpen, inFlightAtClose: inFlight("sess-c") });
+        return out;
+      },
+    };
+    const outcome = await compactionTakeover(EVENT, deps);
+    expect(outcome.kind).toBe("answer");
+    expect(background.abortController.signal.aborted).toBe(true);
+    // the first wrapped wait opened while the background run still held the
+    // lock and closed once it released — the wait rode the $ call, never the
+    // hook's own budget
+    expect(wraps[0]).toEqual({ inFlightAtOpen: true, inFlightAtClose: false });
+    expect(h.order).toContain("persist:c-1");
+    expect(inFlight("sess-c")).toBe(false);
+  });
+
+  test("an idle lock acquires straight away — no extra wrapped wait", async () => {
+    recordMeasure("sess-c", { tokens: 50_000, window: 200_000 });
+    const h = makeHarness();
+    let wrapped = 0;
+    const deps = {
+      ...h.deps,
+      viaToolCall: async <T>(work: () => Promise<T>): Promise<T> => {
+        wrapped += 1;
+        return work();
+      },
+    };
+    expect((await compactionTakeover(EVENT, deps)).kind).toBe("answer");
+    expect(wrapped).toBe(1); // only the ensure-ready phases
+  });
+
+  test("the dispatch aborts while the gate waits for the in-flight run: no stages, no snapshot, the lock ends idle", async () => {
+    recordMeasure("sess-c", { tokens: 50_000, window: 200_000 });
+    const h = makeHarness();
+    const dispatch = new AbortController();
+    holdBackgroundRun("sess-c", 20);
+    const deps = {
+      ...h.deps,
+      dispatchSignal: dispatch.signal,
+      viaToolCall: async <T>(work: () => Promise<T>): Promise<T> => {
+        dispatch.abort(); // the engine stopped waiting mid-wait
+        return work();
+      },
+    };
+    const outcome = await compactionTakeover(EVENT, deps);
+    expect(outcome).toEqual({ kind: "pass" });
+    expect(h.order.filter((s) => s !== "pin")).toEqual([]); // no observer, builder, selector or persist
+    expect(compactionCountOf(h.store as never)).toBe(0);
+    expect(inFlight("sess-c")).toBe(false);
+    expect(h.logs.some((l) => l.includes("dispatch was aborted before the gate acquired"))).toBe(true);
+  });
+
+  test("without the wrapper the inline wait still stands down when the dispatch aborted during it", async () => {
+    recordMeasure("sess-c", { tokens: 50_000, window: 200_000 });
+    const h = makeHarness();
+    const dispatch = new AbortController();
+    const background = holdBackgroundRun("sess-c", 20);
+    background.abortController.signal.addEventListener("abort", () => dispatch.abort(), { once: true });
+    const outcome = await compactionTakeover(EVENT, { ...h.deps, dispatchSignal: dispatch.signal });
+    expect(outcome).toEqual({ kind: "pass" });
+    expect(h.order.filter((s) => s !== "pin")).toEqual([]);
+    expect(inFlight("sess-c")).toBe(false);
+  });
+
+  test("a dispatch abort after the acquire reaches the gate's own controller: cancel, no snapshot", async () => {
+    recordMeasure("sess-c", { tokens: 50_000, window: 200_000 });
+    const dispatch = new AbortController();
+    const seen: string[] = [];
+    const h = makeHarness({
+      runs: {
+        runObserver: async (input) => {
+          dispatch.abort(); // the user pressed Esc mid-catch-up
+          seen.push(`observer-signal-aborted:${String(input.signal.aborted)}`);
+        },
+        runBuilder: async () => {
+          seen.push("builder");
+        },
+        runSelector: async () => {},
+      },
+    });
+    const outcome = await compactionTakeover(EVENT, { ...h.deps, dispatchSignal: dispatch.signal });
+    // forwarded into the gate's controller: the phases stop at the next check
+    expect(seen).toEqual(["observer-signal-aborted:true"]);
+    expect(outcome.kind).toBe("skip");
+    expect(h.notifications.map((n) => n.message)).toEqual(["session-owl compaction canceled: compaction aborted"]);
+    expect(h.order).not.toContain("persist:c-1");
+  });
+
+  test("an abort landing after the ready phases settled still never persists a snapshot", async () => {
+    recordMeasure("sess-c", { tokens: 50_000, window: 200_000 });
+    const h = makeHarness();
+    const dispatch = new AbortController();
+    const deps = {
+      ...h.deps,
+      dispatchSignal: dispatch.signal,
+      viaToolCall: async <T>(work: () => Promise<T>): Promise<T> => {
+        const out = await work();
+        dispatch.abort(); // the verdict is "ok", the render has not started
+        return out;
+      },
+    };
+    const outcome = await compactionTakeover(EVENT, deps);
+    expect(outcome.kind).toBe("skip");
+    expect(h.order).not.toContain("persist:c-1");
+    expect(compactionCountOf(h.store as never)).toBe(0); // the counter never moved
+    expect(h.store.lastCompactionLedger).toBeNull(); // the usage baseline never moved
   });
 });
 

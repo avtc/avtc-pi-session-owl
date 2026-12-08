@@ -42,6 +42,15 @@ describe("conflicts timeline — parsing + active windows", () => {
     expect(activeIntervals([ev("pause", 100), ev("resume", 200)])).toEqual([]);
   });
 
+  test("an earlier process's unresumed pause closes the window until a later process anchors its resume", () => {
+    const dead = [ev("enable", 100), ev("pause", 200)]; // paused, then the process ended
+    expect(activeIntervals([...dead, ev("enable", 500)])).toEqual([{ start: 100, end: 200 }]);
+    expect(activeIntervals([...dead, ev("enable", 500), ev("resume", 500)])).toEqual([
+      { start: 100, end: 200 },
+      { start: 500, end: null },
+    ]);
+  });
+
   test("union across processes: two timelines interleave by coordinate", () => {
     const a = [ev("enable", 100), ev("disable", 600)];
     const b = [ev("pause", 200), ev("resume", 500)];

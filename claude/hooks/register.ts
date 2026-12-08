@@ -57,6 +57,7 @@ import { recomputePauseSet, runConflictActivation } from "../host/conflicts/acti
 import { recordBWitness, recordFoldList } from "../host/conflicts/channel-a-prime.js";
 import { handlePluginRegisterEnvelope, recordLiveOutcome, resetWaveLiveHits } from "../host/conflicts/channel-b.js";
 import { observeCompactionRow, recordCompactAnswer } from "../host/conflicts/channel-c.js";
+import { createCompactClaims } from "../host/conflicts/compact-claims.js";
 import {
   conflictPauseLogLine,
   conflictsDetectedLogLine,
@@ -977,18 +978,20 @@ async function onClassicSessionStart($: any, e: AnyEvent, next: Next) {
       await runConflictActivationOnce($, configDir, $.plugin.root);
       ensureLive();
       // The per-process timeline anchor: an enabled owl records its enable
-      // transition (and a pause mirror when the activation found conflicts),
-      // so Channel C's owl-active windows cover this process from the start.
+      // transition AND its own pause state, so Channel C's owl-active
+      // windows cover this process from the start. The pause is runtime-only
+      // while the timeline is a union across processes: an earlier process
+      // that paused and ended without a resume would otherwise keep every
+      // later window closed — this process's resume closes it.
       if (state.isOwlEnabled()) {
-        guarded(appendTimelineEvent({ t: "enable", at: Date.now() }), "timeline append");
-        if (
-          isConflictPaused(() => ({
-            enabled: state.isOwlEnabled(),
-            ignoreConflicts: state.isOwlIgnoreConflicts(),
-          }))
-        ) {
-          guarded(appendTimelineEvent({ t: "pause", at: Date.now() }), "timeline append");
-        }
+        const anchorAt = Date.now();
+        const pausedAtStart = isConflictPaused(() => ({
+          enabled: state.isOwlEnabled(),
+          ignoreConflicts: state.isOwlIgnoreConflicts(),
+        }));
+        guarded(appendTimelineEvent({ t: "enable", at: anchorAt }), "timeline append");
+        guarded(appendTimelineEvent({ t: pausedAtStart ? "pause" : "resume", at: anchorAt }), "timeline append");
+        timelinePausedMirror = pausedAtStart;
       }
       // Restart persistence for the rewind alignment's compaction exemption
       // was moved ABOVE the process-start checkpoint (the start check
@@ -1405,9 +1408,9 @@ async function onSessionAppend($: any, e: AnyEvent, next: Next) {
       // compaction as up to TWO rows — each adjudicates on its own
       // coordinate and the claim itself stays until it expires.
       const claimKey = compactClaimKey(boundarySession, compactionAgentId);
-      const claim = compactClaims.get(claimKey);
-      if (claim !== undefined && rowAt >= claim.at && Date.now() - claim.at <= COMPACT_SKIP_CLAIM_MS) {
-        if (claim.kind === "answer") {
+      const claimKind = compactClaims.match(claimKey, rowAt, Date.now());
+      if (claimKind !== null) {
+        if (claimKind === "answer") {
           await recordCompactAnswer(
             rowUuid,
             {
@@ -1840,6 +1843,11 @@ async function onTurnStart(_$: any, e: AnyEvent, next: Next) {
 
 async function onTurnComplete($: any, e: AnyEvent, next: Next) {
   armAll($);
+  // set when this boundary scheduled the main conversation's agent-initiated
+  // compaction: its gate observes the same rows, so the boundary's own
+  // background stages stand aside (a run started here would only hold the
+  // lock the compaction is about to take)
+  let compactionFiring = false;
   try {
     // The agent-initiated compaction fires at this boundary: the turn is
     // done and the compact call runs deferred past this hook (between
@@ -1862,7 +1870,7 @@ async function onTurnComplete($: any, e: AnyEvent, next: Next) {
         ) {
           clearPendingCompact(fireKey);
         } else {
-          firePendingAgentCompact(fireKey, parseAgentCompactValue(state.getOwlAgentCompact()), {
+          compactionFiring = firePendingAgentCompact(fireKey, parseAgentCompactValue(state.getOwlAgentCompact()), {
             sessionCompact: (input) => $.session.compact(input),
             promptSubmit: (input) => $.prompt.submit(input),
             clockAfter: (ms, cb) => $.clock.after(ms, cb),
@@ -1996,6 +2004,10 @@ async function onTurnComplete($: any, e: AnyEvent, next: Next) {
           log.info(
             `trigger [${key}]: observe=skip (reason=rewind verdict application pending — this boundary's stages defer to the next)`,
           );
+        } else if (agentId === null && compactionFiring) {
+          log.info(
+            `trigger [${key}]: observe=skip (reason=the agent-initiated compaction fires at this boundary — its gate observes these rows)`,
+          );
         } else if (forkPending) {
           log.info(`trigger [${key}]: observe=skip (reason=the fork's base is still resolving)`);
         } else {
@@ -2088,17 +2100,19 @@ async function onSessionCompact(_$: any, e: AnyEvent, next: Next) {
     typeof (e as { agentId?: unknown }).agentId === "string" ? (e as { agentId: string }).agentId : null;
   const compactSessionId = state.getCurrentSession();
   const claimKey = compactClaimKey(compactSessionId, compactAgentId);
-  // prune expired entries while we are here (the map stays bounded by the
-  // process's conversation count)
-  for (const [k, claim] of compactClaims) {
-    if (Date.now() - claim.at > COMPACT_SKIP_CLAIM_MS) compactClaims.delete(k);
-  }
-  compactClaims.set(claimKey, { at: Date.now(), kind: "skip" });
+  compactClaims.open(claimKey, Date.now());
   guarded(appendTimelineEvent({ t: "compact-skip", at: Date.now() }), "timeline append");
+  // Every pass-through re-opens the claim as the hook returns: the engine's
+  // own summarization starts only now, and on a large session its rows land
+  // minutes later — still the compaction owl was consulted on.
+  const passThrough = () => {
+    compactClaims.settle(claimKey, "skip", Date.now());
+    return next(e);
+  };
   // The disabled master switch passes native compaction through — the same
   // live predicate every other gate in this closure reads (the settings
   // flip path mirrors it; the claim above stands for this outcome too).
-  if (!state.isOwlEnabled()) return next(e);
+  if (!state.isOwlEnabled()) return passThrough();
   // subagentMode "disabled": EVERY agent-scoped compaction is declined —
   // native compaction runs, owl answers nothing (session-owl is off for
   // subagents; their compaction belongs to the
@@ -2106,7 +2120,7 @@ async function onSessionCompact(_$: any, e: AnyEvent, next: Next) {
   // crosses its window simply takes the engine's native compaction. The
   // main conversation has no agentId.
   if (compactAgentId !== null && state.subagentsFullyDisabled()) {
-    return next(e);
+    return passThrough();
   }
   // A machinery agent's own conversation crossed its auto-compact window
   // (the engine checks while preparing the agent's next request). pi ends a
@@ -2131,7 +2145,7 @@ async function onSessionCompact(_$: any, e: AnyEvent, next: Next) {
   }
   // No live session ⇒ no conversation to gate on: claim recorded, native
   // compaction proceeds (the pass-through path).
-  if (compactSessionId === null) return next(e);
+  if (compactSessionId === null) return passThrough();
   // The takeover gate: pause → enabled → cut → lock → ensure-ready →
   // render → snapshot → answer, fixed internally. "answer" / "skip" are
   // owl's verdicts and replace the platform's own compaction; "pass" hands
@@ -2177,22 +2191,28 @@ async function onSessionCompact(_$: any, e: AnyEvent, next: Next) {
   const outcome = await raceTakeoverWithSignal(
     compactionTakeover(
       e as unknown as CompactEvent,
-      withBudgetFreeWait(gateDeps, {
-        call: (tool, args) => bridge.currentServices().toolCall(tool, args),
-        onError: (message, err) => report(message, err),
-        signal: compactSignal,
-        onStall: (key) => {
-          // a stalled dispatch = a queued user gesture (Esc serializes behind
-          // the in-flight hook on this build): abort the gate's controller so
-          // the stages unwind and the hook returns — the engine then processes
-          // the gesture and the compaction is cancelled around us
-          try {
-            abortActiveFor(key);
-          } catch (cause) {
-            report("compaction stall wire failed", cause);
-          }
+      // the gate reads the dispatch signal itself as well: an abort that
+      // lands while it still waits for an in-flight run (the wires above
+      // reach only the lock's current holder) stands it down
+      withBudgetFreeWait(
+        { ...gateDeps, ...(compactSignal !== undefined ? { dispatchSignal: compactSignal } : {}) },
+        {
+          call: (tool, args) => bridge.currentServices().toolCall(tool, args),
+          onError: (message, err) => report(message, err),
+          signal: compactSignal,
+          onStall: (key) => {
+            // a stalled dispatch = a queued user gesture (Esc serializes behind
+            // the in-flight hook on this build): abort the gate's controller so
+            // the stages unwind and the hook returns — the engine then processes
+            // the gesture and the compaction is cancelled around us
+            try {
+              abortActiveFor(key);
+            } catch (cause) {
+              report("compaction stall wire failed", cause);
+            }
+          },
         },
-      }),
+      ),
     ),
     compactSignal,
     (key) => {
@@ -2206,10 +2226,10 @@ async function onSessionCompact(_$: any, e: AnyEvent, next: Next) {
   );
   if (outcome.kind !== "pass") {
     // owl ANSWERED (its verdict replaced the native compaction): the rows
-    // the platform persists for it are owl's own — refresh the claim at the
+    // the platform persists for it are owl's own — re-open the claim at the
     // VERDICT (the gate above may have run for many minutes; an entry-time
     // claim would already be expired when the rows land)
-    compactClaims.set(claimKey, { at: Date.now(), kind: "answer" });
+    compactClaims.settle(claimKey, "answer", Date.now());
     // the fold's materialized rows arrive right after, in order — arm the
     // in-order matcher with the answer's own messages: the summary row
     // records as the compaction entry, the rest are stamped remat (never
@@ -2227,7 +2247,9 @@ async function onSessionCompact(_$: any, e: AnyEvent, next: Next) {
     }
     return outcome.result;
   }
-  return next(e);
+  // a pass — owl stood aside (paused, disabled mid-gate, or the engine
+  // stopped waiting for the hook): the engine's own compaction runs now
+  return passThrough();
 }
 
 /** The per-conversation claim key (the compact event and the compaction row
@@ -2236,21 +2258,16 @@ function compactClaimKey(sessionId: string | null, agentId: string | null): stri
   return state.conversationKey(sessionId ?? "", agentId);
 }
 
-/** When owl last touched a compaction of this conversation: PER
- *  CONVERSATION, with the outcome's kind. kind "skip" is set when the
- *  compact event arrives (owl was consulted — whatever it decides, the
- *  compaction rows that follow are owl-known); kind "answer" REFRESHES the
- *  claim at the verdict (the ensure-ready gate can run arbitrarily long
- *  before owl answers — the claim window must start at the answer, not at
- *  the entry). While a claim is inside its window, EVERY door-compaction
- *  row of the conversation adjudicates as owl-known — the platform
- *  persists a compaction as up to TWO rows (kickoff cell 3), so a one-shot
- *  claim would hit owl's own second row. */
-const compactClaims = new Map<string, { at: number; kind: "skip" | "answer" }>();
-/** How long a claim stays open: the compaction's rows land within seconds
- *  of the verdict; a compaction that never produced rows (aborted) must
- *  not swallow a much-later foreign row. */
-const COMPACT_SKIP_CLAIM_MS = 60_000;
+/** The compactions owl's hook saw, PER CONVERSATION, with the outcome's
+ *  kind: opened when the compact event arrives (owl was consulted —
+ *  whatever it decides, the compaction rows that follow are owl-known) and
+ *  re-opened as the hook returns, for every outcome (an answer's rows land
+ *  after the verdict; a pass-through's after the engine's own
+ *  summarization). While a claim is open, EVERY door-compaction row of the
+ *  conversation adjudicates as owl-known — the platform persists a
+ *  compaction as up to TWO rows, so a one-shot claim would hit owl's own
+ *  second row. */
+const compactClaims = createCompactClaims();
 
 // --- tools / commands / agents / ui (shells) -----------------------------------------
 
