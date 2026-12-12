@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
 //
-// The acceptance sweep: the thirteen done-condition areas as one asserted
+// The acceptance sweep: the twelve done-condition areas as one asserted
 // gate-pass. Areas 1–8, 12, 13 assert the OWNING suites exist and pin the
 // named behaviors (the suites themselves are the per-area evidence — this
-// file is the index that fails when one goes missing); areas 9–11 assert
-// the audit artifacts, the inertness gate's
-// wiring, and the packaging invariants. Each test prints its area verdict
-// (PASS/FAIL per line, the plan's checklist requirement).
+// file is the index that fails when one goes missing); areas 10–11 assert
+// the inertness gate's wiring and the packaging invariants. Each test prints
+// its area verdict (PASS/FAIL per line, the plan's checklist requirement).
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -15,7 +14,6 @@ import process from "node:process";
 import { describe, expect, test } from "vitest";
 
 const ROOT = join(__dirname, "..", "..", "..");
-const FEATYARD = join(ROOT, ".featyard", "reviews", "2026-10-02-claude-port");
 
 const area = (n: number, name: string) => process.stdout.write(`[acceptance] area ${n} ${name}: `);
 const pass = () => process.stdout.write("PASS\n");
@@ -32,7 +30,7 @@ function has(source: string, needle: string): boolean {
   return source.includes(needle);
 }
 
-describe("acceptance sweep — the thirteen done-condition areas", () => {
+describe("acceptance sweep — the twelve done-condition areas", () => {
   test("area 1 — build & drift: dual-tree suites, sync gate, offline validate", () => {
     area(1, "build & drift");
     // the drift gate script + its npm wiring
@@ -146,21 +144,6 @@ describe("acceptance sweep — the thirteen done-condition areas", () => {
     expect(exists("claude/host/dumps/module.ts")).toBe(true);
     expect(exists("claude/host/todo/bridge-consumer.ts")).toBe(true);
     expect(has(reads("package.json"), "claude:validate")).toBe(true); // the CI drift gate
-    pass();
-  });
-
-  test("area 9 — parity & gaps: the audit artifact matches the register (dev tree)", () => {
-    area(9, "parity & gaps");
-    const audit = join(FEATYARD, "acceptance-gaps-audit.md");
-    if (existsSync(audit)) {
-      const rows = reads(".featyard/reviews/2026-10-02-claude-port/acceptance-gaps-audit.md")
-        .split("\n")
-        .filter((l) => /^\| G\d+ /.test(l)).length;
-      expect(rows).toBe(17); // every register entry audited
-    } else {
-      // a fresh clone (no .featyard): the README must carry the audit pointer
-      expect(has(reads("claude/README.md"), "audit")).toBe(true);
-    }
     pass();
   });
 

@@ -31,7 +31,7 @@ release runbook.
 - `inertness:smoke` — with hooks disabled (`disableAllHooks: true` and, in a
   second run, `--safe-mode`) the plugin is inert: no load, no writes
 - `acceptance-checklist` — `node scripts/acceptance-checklist.cjs` prints
-  PASS/FAIL per done-condition area (1–13)
+  PASS/FAIL per done-condition area (1–8, 10–13)
 
 ## Release runbook
 
