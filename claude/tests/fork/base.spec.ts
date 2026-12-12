@@ -14,6 +14,7 @@ import {
   forkBaseFrom,
   forkDescriptorOf,
   highWaterOf,
+  inheritedOf,
   parseForkDescriptor,
   partsDirOf,
   readForkDescriptor,
@@ -113,6 +114,7 @@ describe("forkBaseFrom — the parent's state at the fork moment", () => {
       parentSessionId: "s",
       parentDir: "/owl/s",
       rows: [],
+      arrival: [],
       ownRecords: atFork,
       live,
       parentBase: null,
@@ -124,12 +126,32 @@ describe("forkBaseFrom — the parent's state at the fork moment", () => {
     expect(Object.isFrozen(base.records)).toBe(true);
   });
 
+  test("the base keeps the parent's arrival order as a frozen copy, and a load of it places by that order", () => {
+    const arrival = ["u0", "x", "r1"];
+    const base = forkBaseFrom({
+      point: point("r1"),
+      parentSessionId: "s",
+      parentDir: "/owl/s",
+      rows: [],
+      arrival,
+      ownRecords: [],
+      live: null,
+      parentBase: null,
+      createdAt: 5,
+    });
+    arrival.push("a2"); // the parent's later arrival
+    expect(base.arrival).toEqual(["u0", "x", "r1"]);
+    expect(Object.isFrozen(base.arrival)).toBe(true);
+    expect(inheritedOf(base).arrival).toBe(base.arrival);
+  });
+
   test("a parent fold read after the fork moment is cut by the live writer's mark", () => {
     const base = forkBaseFrom({
       point: point("r1"),
       parentSessionId: "s",
       parentDir: "/owl/s",
       rows: [],
+      arrival: [],
       ownRecords: [rec("p-old", 1), rec("p-main", 1), rec("p-main", 2), rec("p-main", 3)],
       live: { producerId: "p-main", lastSeq: 2 },
       parentBase: null,
@@ -145,6 +167,7 @@ describe("forkBaseFrom — the parent's state at the fork moment", () => {
       parentSessionId: "s",
       parentDir: "/owl/s",
       rows: [],
+      arrival: [],
       ownRecords: [rec("p-old", 1), late, rec("p-main", 1)],
       live: { producerId: "p-main", lastSeq: 1 },
       parentBase: null,
@@ -160,6 +183,7 @@ describe("forkBaseFrom — the parent's state at the fork moment", () => {
       parentSessionId: "s",
       parentDir: "/owl/s",
       rows: [],
+      arrival: [],
       ownRecords: [rec("p-main", 1)],
       live: { producerId: "p-main", lastSeq: 1 },
       parentBase: null,
@@ -170,6 +194,7 @@ describe("forkBaseFrom — the parent's state at the fork moment", () => {
       parentSessionId: "s",
       parentDir: "/owl/s-f1",
       rows: [],
+      arrival: [],
       ownRecords: [rec("p-f1", 1), rec("p-f1", 2)],
       live: { producerId: "p-f1", lastSeq: 2 },
       parentBase,
@@ -190,6 +215,7 @@ describe("the fork-base descriptor", () => {
     parentSessionId: "s",
     parentDir: "/owl/s-f1",
     rows: [],
+    arrival: [],
     ownRecords: [rec("p-f1", 3)],
     live: { producerId: "p-f1", lastSeq: 3 },
     parentBase: null,

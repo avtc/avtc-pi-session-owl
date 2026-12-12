@@ -54,6 +54,7 @@ function baseAt(point: ForkPoint): ForkBase {
     parentSessionId: "s",
     parentDir: "/owl/s",
     rows: [],
+    arrival: [],
     ownRecords: [],
     live: { producerId: "p-main", lastSeq: 4 },
     parentBase: null,

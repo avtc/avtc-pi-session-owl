@@ -7,6 +7,16 @@
 // a base snapshot's parts are read from the directory of the conversation
 // that wrote them.
 import { beforeEach, describe, expect, test } from "vitest";
+import { childLinksConsistent } from "../../core/src/graph/invariants.js";
+import {
+  getGraphStore,
+  type LoadResult,
+  load,
+  resetConversationStates,
+  type StoreContext,
+} from "../../core/src/store/graph-store.js";
+import type { SessionOwlGraph } from "../../core/src/types.js";
+import { baseRowsOf, forkBaseFrom, inheritedOf as inheritedOfBase } from "../../host/fork/base.js";
 import { loadStoreState } from "../../host/start/backfill.js";
 import { createMemoryFs } from "../../host/storage/fs-adapter.js";
 import { type LedgerRecord, LedgerWriter } from "../../host/storage/ledger.js";
@@ -66,9 +76,33 @@ describe("resolveLoadSnapshot — parts read from the writer's directory", () =>
 });
 
 describe("prepareStoreContext — inherited records", () => {
-  function inheritedOf(records: LedgerRecord[], dirOf: (r: LedgerRecord) => string = () => PARENT): InheritedRecords {
-    return { records, partsDirOf: dirOf };
+  function inheritedOf(
+    records: LedgerRecord[],
+    dirOf: (r: LedgerRecord) => string = () => PARENT,
+    arrival: readonly string[] = [],
+  ): InheritedRecords {
+    return { records, partsDirOf: dirOf, arrival };
   }
+
+  test("an inherited record anchored at a row off the base's branch is served where its parent serves it", async () => {
+    // the parent's mirror: a served row, then x (a canceled command's echo —
+    // off the served branch), then the next served row; the fork's mirror
+    // holds the served rows only
+    const anchored = (seq: number, row: string): LedgerRecord => ({ ...rec("p-main", seq, seq), marker: row, at: row });
+    const ledger = new LedgerWriter(fs, FORK, "p-fork", () => 9);
+    const mirror = new MirrorWriter(fs, FORK, "p-fork");
+    mirror.adoptRows([
+      userRow("b1", null, "go", "2026-11-29T00:00:00.000Z"),
+      userRow("b2", "b1", "more", "2026-11-29T00:00:02.000Z"),
+      userRow("f1", "b2", "directive", "2026-11-29T00:00:03.000Z"),
+    ]);
+    const prepared = await prepareStoreContext(fs, FORK, ledger, mirror, {
+      inherited: inheritedOf([anchored(1, "b1"), anchored(2, "x"), anchored(3, "b2")], () => PARENT, ["b1", "x", "b2"]),
+    });
+    const served = prepared.ctx.getBranch("f1").map((e) => e.id);
+    expect(served).toEqual(["b1", "p-main:1", "p-main:2", "b2", "p-main:3", "f1"]);
+    expect(prepared.arrivalOrder()).toEqual(["b1", "x", "b2", "f1"]);
+  });
 
   test("inherited records merge into the fold order with the own fold, and stay through a refresh", async () => {
     let now = 2;
@@ -124,6 +158,85 @@ describe("prepareStoreContext — inherited records", () => {
   });
 });
 
+describe("a fork's graph — its parent's graph at the fork point", () => {
+  async function graphOf(ctx: StoreContext): Promise<{ result: LoadResult; graph: SessionOwlGraph }> {
+    resetConversationStates();
+    const result = await load(ctx);
+    return { result, graph: getGraphStore().graph };
+  }
+  const node = (id: string) => ({
+    type: "create_node",
+    id,
+    summary: id,
+    importance: "med",
+    parentNode: null,
+    state: "active",
+  });
+  const delta = (...deltas: unknown[]) => ({ kind: "graph_delta", deltas });
+
+  test("a parent record anchored at a row off the served branch replays where the parent replays it", async () => {
+    // the parent: a served row, then x (a canceled command's echo — off the
+    // served branch, the live tip while n2 was written), then the next one
+    const rows = new MirrorWriter(fs, PARENT, "p-rows");
+    rows.bufferRow(userRow("b1", null, "go", "2026-11-29T00:00:00.000Z"));
+    rows.bufferRow(
+      userRow("x", "b1", "<local-command-stdout>Cancelled</local-command-stdout>", "2026-11-29T00:00:01.000Z"),
+    );
+    rows.bufferRow(userRow("b2", "b1", "more", "2026-11-29T00:00:02.000Z"));
+    await rows.flush();
+    let now = 1;
+    const writer = new LedgerWriter(fs, PARENT, "p-main", () => now);
+    writer.append("graph_delta", delta(node("n1")), "b1");
+    now = 2;
+    writer.append("graph_delta", delta(node("n2")), "x");
+    now = 3;
+    writer.append("graph_delta", delta({ type: "mv", sourceIds: ["n2"], destId: "n1" }), "b2");
+    await writer.flush();
+
+    const parentMirror = new MirrorWriter(fs, PARENT, "p-main-load");
+    const parent = await loadStoreState(parentMirror, new LedgerWriter(fs, PARENT, "p-main-load"), {
+      sessionId: "s",
+      fs,
+      transcriptPath: null,
+    });
+    const parentGraph = await graphOf(parent.prepared.ctx);
+    expect(parentGraph.result.skippedDeltas).toBe(0);
+    expect(parentGraph.graph.nodes.get("n2" as never)?.parentNode).toBe("n1");
+
+    const baseRows = baseRowsOf(parentMirror, (leaf) => parent.prepared.branchThrough(leaf), "b2");
+    expect(baseRows?.map((r) => r.uuid)).toEqual(["b1", "b2"]); // x is no base row
+    const base = forkBaseFrom({
+      point: {
+        parentKey: "s",
+        parentAgentId: null,
+        parentLastUuid: "b2",
+        basis: "derived",
+        derivedUuid: "b2",
+        refUuid: null,
+      },
+      parentSessionId: "s",
+      parentDir: PARENT,
+      rows: baseRows ?? [],
+      arrival: parent.prepared.arrivalOrder(),
+      ownRecords: parent.prepared.recordsRef.flushed,
+      live: null,
+      parentBase: null,
+      createdAt: 10,
+    });
+    const fork = await loadStoreState(new MirrorWriter(fs, FORK, "p-fork"), new LedgerWriter(fs, FORK, "p-fork"), {
+      sessionId: "s",
+      fs,
+      transcriptPath: null,
+      inherited: { ...inheritedOfBase(base), rows: base.rows },
+    });
+    const forkGraph = await graphOf(fork.prepared.ctx);
+    expect(forkGraph.result.skippedDeltas).toBe(0);
+    expect(forkGraph.graph.nodes.get("n2" as never)?.parentNode).toBe("n1");
+    expect(forkGraph.graph.nodes.get("n1" as never)?.childNodeIds).toEqual(["n2"]);
+    expect(childLinksConsistent(forkGraph.graph)).toBe(true);
+  });
+});
+
 describe("loadStoreState — a fork's inherited rows", () => {
   test("indexed ahead of the own rows (whatever their stamps), never flushed into the fork's directory", async () => {
     // the fork's own first row, flushed in an earlier turn: its parent is the fork point
@@ -141,7 +254,7 @@ describe("loadStoreState — a fork's inherited rows", () => {
       sessionId: "s",
       fs,
       transcriptPath: null,
-      inherited: { rows: inheritedRows, records: [], partsDirOf: () => PARENT },
+      inherited: { rows: inheritedRows, records: [], partsDirOf: () => PARENT, arrival: [] },
     });
     expect(mirror.arrivalOrder()).toEqual(["b1", "b2", "f1"]);
     expect(mirror.servedBranch("f1")).toEqual(["b1", "b2", "f1"]);

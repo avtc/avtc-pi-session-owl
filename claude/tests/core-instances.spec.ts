@@ -10,13 +10,20 @@ import * as path from "node:path";
 // entries, counting reads = load replays) — the real storage adapter replaces
 // these in its own suite, not here.
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { applyCreateNode, applyRecordObservation } from "../core/src/graph/mutations.js";
+import { childLinksConsistent } from "../core/src/graph/invariants.js";
+import { applyCreateNode, applyMv, applyRecordObservation } from "../core/src/graph/mutations.js";
 import { log } from "../core/src/log.js";
 import { _resetRunLock } from "../core/src/runtime/run-lock.js";
 import { _resetSessionAffinity } from "../core/src/runtime/session-affinity.js";
-import { encodeObservation, OBSERVATION_TYPE, type ObservationEntry } from "../core/src/store/codecs.js";
+import {
+  encodeDetails,
+  encodeObservation,
+  GRAPH_DELTA_TYPE,
+  OBSERVATION_TYPE,
+  type ObservationEntry,
+} from "../core/src/store/codecs.js";
 import { getGraphStore, type StoreCustomEntry } from "../core/src/store/graph-store.js";
-import { makeObservation, type NodeId, type ObsId } from "../core/src/types.js";
+import { makeObservation, type NodeId, type ObsId, SessionOwlGraph } from "../core/src/types.js";
 import {
   _resetCoreInstances,
   currentCoreKey,
@@ -282,6 +289,64 @@ describe("core multiplexer — serialized swap", () => {
     await getCore("sA", { ctxFactory: () => ctx }); // the next arrival cold-loads
     expect(renderDetails("o1", ["e0"], countingResolver)).not.toBeNull();
     expect(resolverCalls).toBe(3); // re-rendered — the teardown dropped the bucket
+  });
+
+  test("two conversations folding one snapshot record never share its node lists", async () => {
+    // a fork's base serves its parent's ledger records — the very objects the
+    // parent's own load folded — so both loads meet ONE snapshot details object
+    const seed = new SessionOwlGraph({ nodes: new Map(), observations: new Map(), nextObsId: 1, nextNodeId: 3 });
+    for (const id of ["n1", "n2"]) {
+      applyCreateNode(seed, { id: id as NodeId, summary: id, importance: "med", parentNode: null, state: "active" });
+    }
+    const details = encodeDetails(seed, null, null);
+    const before = JSON.stringify(details);
+    const served = (): StoreContext => ({
+      appendEntry: () => {},
+      getLeafId: () => "c1",
+      getBranch: () => [{ type: "compaction", id: "c1", details }],
+    });
+    const parent = await getCore("sP", { ctxFactory: served });
+    const parentGraph = parent.store.getGraphStore().graph;
+    applyMv(parentGraph, { sourceIds: ["n2" as NodeId], destId: "n1" as NodeId }, "source");
+    expect(JSON.stringify(details)).toBe(before); // the record keeps what it recorded
+
+    const fork = await getCore("sP|fork-1", { ctxFactory: served });
+    const forkGraph = fork.store.getGraphStore().graph;
+    expect(forkGraph.nodes.get("n1" as NodeId)?.childNodeIds).toEqual([]);
+    applyMv(forkGraph, { sourceIds: ["n1" as NodeId], destId: "n2" as NodeId }, "source");
+
+    const back = await getCore("sP");
+    const graph = back.store.getGraphStore().graph;
+    expect(graph).toBe(parentGraph); // the resident parent graph, untouched by the fork
+    expect(graph.nodes.get("n1" as NodeId)?.childNodeIds).toEqual(["n2"]);
+    expect(graph.nodes.get("n2" as NodeId)?.childNodeIds).toEqual([]);
+    expect(childLinksConsistent(graph)).toBe(true);
+  });
+
+  test("an observation a load adopts from a graph_delta record stays the record's own", async () => {
+    const record = obs("o1", "captured");
+    const entries: StoreCustomEntry[] = [
+      {
+        type: "custom",
+        id: "d1",
+        customType: GRAPH_DELTA_TYPE,
+        data: {
+          kind: "graph_delta",
+          deltas: [
+            { type: "create_node", id: "n1", summary: "n1", importance: "med", parentNode: null, state: "new" },
+            { type: "record_observation", obs: record },
+            { type: "create_node", id: "n2", summary: "n2", importance: "med", parentNode: null, state: "new" },
+          ],
+        },
+      },
+    ];
+    const core = await getCore("sQ", {
+      ctxFactory: () => ({ appendEntry: () => {}, getLeafId: () => "d1", getBranch: () => [...entries] }),
+    });
+    const graph = core.store.getGraphStore().graph;
+    applyMv(graph, { sourceIds: ["o1" as ObsId], destId: "n2" as NodeId }, "source");
+    expect(graph.observations.get("o1" as ObsId)?.parentNode).toBe("n2");
+    expect(record.parentNode).toBe("n1");
   });
 
   test("a handoff eviction of the LIVE key makes its next getCore a cold reload, never an empty graph", async () => {

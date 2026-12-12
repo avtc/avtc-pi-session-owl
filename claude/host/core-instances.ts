@@ -66,6 +66,7 @@ import type { StoreContext } from "../core/src/store/graph-store.js";
 import * as graphStore from "../core/src/store/graph-store.js";
 import { errDetail } from "./log/err-detail.js";
 import { agentIdOfKey, type ConversationState, ensureConversation, sessionIdOfKey } from "./state.js";
+import { loadViewOf } from "./storage/load-view.js";
 
 export type { StoreContext };
 /** The entry-resolver seam type (from the details module). */
@@ -273,7 +274,9 @@ async function swapTo(key: string, forceLoad = false): Promise<void> {
       // persists) would stay invisible to the fold and the graph would come
       // up empty every cross-conversation switch
       await (ctx as { refresh?: () => Promise<void> }).refresh?.();
-      await graphStore.load(ctx);
+      // the graph owns every payload it folds in: the served records are
+      // shared with the record cache and every fork base cut from it
+      await graphStore.load(loadViewOf(ctx));
     }
   } finally {
     if (keptDetailsBucket !== null) details.reattachActiveDetailsBucket(keptDetailsBucket);

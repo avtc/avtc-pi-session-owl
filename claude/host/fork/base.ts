@@ -31,6 +31,10 @@ export interface ForkBase {
   rows: readonly MirroredRow[];
   /** The parent's records within the high-water mark (inherited ones too). */
   records: readonly LedgerRecord[];
+  /** The parent's row arrival order at the cut, served rows or not (its own
+   *  base's included): the axis the parent places its records by — a record
+   *  anchored at a row the base's rows leave out keeps its parent position. */
+  arrival: readonly string[];
   /** The parent's own directory (its records' snapshot parts live there). */
   parentDir: string;
   /** The writer directory of each record the PARENT inherited (a fork of a
@@ -45,13 +49,20 @@ export function partsDirOf(base: ForkBase, record: LedgerRecord): string {
 }
 
 /** What a load serves ahead of its own state from a base: its rows, its
- *  records, and where each record's snapshot parts live. */
+ *  records, where each record's snapshot parts live, and the arrival order
+ *  the records are placed by. */
 export function inheritedOf(base: ForkBase): {
   rows: readonly MirroredRow[];
   records: readonly LedgerRecord[];
   partsDirOf: (record: LedgerRecord) => string;
+  arrival: readonly string[];
 } {
-  return { rows: base.rows, records: base.records, partsDirOf: (record) => partsDirOf(base, record) };
+  return {
+    rows: base.rows,
+    records: base.records,
+    partsDirOf: (record) => partsDirOf(base, record),
+    arrival: base.arrival,
+  };
 }
 
 /** The parent's row reads a base needs. */
@@ -129,6 +140,8 @@ export interface ForkBaseInputs {
   parentSessionId: string;
   parentDir: string;
   rows: readonly MirroredRow[];
+  /** The parent's row arrival order its records are placed by. */
+  arrival: readonly string[];
   /** The parent's own records at hand (its fold ∪ its live records; a fold
    *  read after the fork moment is cut by the live writer's mark). */
   ownRecords: readonly LedgerRecord[];
@@ -183,6 +196,7 @@ export function forkBaseFrom(inputs: ForkBaseInputs): ForkBase {
     hw: Object.freeze(hw),
     rows: inputs.rows,
     records,
+    arrival: Object.freeze([...inputs.arrival]),
     parentDir: inputs.parentDir,
     inheritedDirs,
     createdAt: inputs.createdAt,
@@ -198,6 +212,8 @@ export interface RestoredBaseInputs {
   /** The parent's records as it serves them now (cut by the descriptor's
    *  mark: everything the parent wrote after the fork moment drops). */
   records: readonly LedgerRecord[];
+  /** The parent's row arrival order its records are placed by. */
+  arrival: readonly string[];
   /** The parent's own base when the parent is itself a fork. */
   parentBase: ForkBase | null;
 }
@@ -215,6 +231,7 @@ export function restoredBaseFrom(inputs: RestoredBaseInputs): ForkBase {
     hw: Object.freeze({ ...d.hw }),
     rows: inputs.rows,
     records,
+    arrival: Object.freeze([...inputs.arrival]),
     parentDir: inputs.parentDir,
     inheritedDirs,
     createdAt: d.createdAt,

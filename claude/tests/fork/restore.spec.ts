@@ -95,9 +95,11 @@ function readyBase(key: string): ForkBase {
 }
 
 /** What a base serves: its rows, its records (each with the directory its
- *  parts resolve from), its mark and its identity. */
+ *  parts resolve from), the arrival order through the fork point its
+ *  records are placed by, its mark and its identity. */
 function served(base: ForkBase | null) {
   if (base === null) return null;
+  const point = base.arrival.indexOf(base.parentLastUuid);
   return {
     parentKey: base.parentKey,
     parentLastUuid: base.parentLastUuid,
@@ -106,6 +108,7 @@ function served(base: ForkBase | null) {
     hw: base.hw,
     rows: base.rows.map((r) => r.uuid),
     records: base.records.map((r) => `${r.producerId}:${r.seq}@${partsDirOf(base, r)}`).sort(),
+    arrival: point < 0 ? base.arrival : base.arrival.slice(0, point + 1),
   };
 }
 
@@ -126,6 +129,7 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
   test("the parent's context loaded: restored from its memory, the base the detection cut", async () => {
     const key = await forkFamily("sess-r1", "fr");
     const detected = served(readyBase(key));
+    expect(detected?.arrival).toEqual(["p0", "r0"]); // main's arrival through the point places the base's records
     await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fr" });
     await handoff("sess-r1", "fr");
     expect(forkStateOf(key)).toBeUndefined();
@@ -148,6 +152,7 @@ describe("fork restore — a resumed fork's base from its descriptor", () => {
   test("the parent's context not loaded: restored from its directory (with its unflushed rows), the same base", async () => {
     const key = await forkFamily("sess-r2", "fs");
     const detected = served(readyBase(key));
+    expect(detected?.arrival).toEqual(["p0", "r0"]);
     await harness.dispatch("turn.complete", { answer: "ok", isAborted: false, agentId: "fs" });
     await handoff("sess-r2", "fs");
     const mainStorage = peekSessionStorage(hostState.conversationKey("sess-r2", null));

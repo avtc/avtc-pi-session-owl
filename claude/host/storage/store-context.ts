@@ -65,11 +65,13 @@ export { SESSION_MARKER_FILENAME } from "./session-marker.js";
 export const ROW_TYPE = "session-owl.row";
 
 /** A fork's inherited records: its ancestors' records through the fork
- *  point, and the directory each one's snapshot parts live in (the
- *  conversation that wrote it). */
+ *  point, the directory each one's snapshot parts live in (the
+ *  conversation that wrote it), and the ancestors' row arrival order the
+ *  records are placed by (served rows or not). */
 export interface InheritedRecords {
   records: readonly LedgerRecord[];
   partsDirOf(record: LedgerRecord): string;
+  arrival: readonly string[];
 }
 
 /** Merge two fold-ordered record lists into one (an own record that repeats
@@ -362,6 +364,10 @@ export interface PreparedContext {
    *  counter) — liveness-resolved, so a rewind serves the older snapshot's
    *  value together with its graph. */
   resolvedSnapshot(): { details: unknown } | null;
+  /** The row arrival order this context places its records by (a fork's:
+   *  its ancestors' arrival ahead of its own rows) — the placement axis a
+   *  fork cut from this context inherits. */
+  arrivalOrder(): string[];
   /** The compaction run anchor holder this context appends under (shared
    *  across re-derivations when the wiring passes one storage-level holder). */
   runAnchor: RunAnchorHolder;
@@ -403,6 +409,19 @@ export async function prepareStoreContext(
   const inheritedIds = new Set(inheritedRecords.map(recordIdOf));
   const partsDir: PartsDir =
     inherited === null ? dir : (r: LedgerRecord) => (inheritedIds.has(recordIdOf(r)) ? inherited.partsDirOf(r) : dir);
+  // The placement axis: a record lands at its `at` row's arrival rank even
+  // when that row is off the served branch (a canceled command's echo, a
+  // rewound tail). A fork's mirror holds only its base's SERVED rows, so the
+  // rows an inherited record anchors at off-branch rank by the ancestors'
+  // arrival — the fork places every inherited record where its parent does,
+  // and replays the same op sequence over the same snapshot.
+  const inheritedArrival = inherited?.arrival ?? [];
+  const inheritedArrivalSet = new Set(inheritedArrival);
+  const arrivalOrder = (): string[] => {
+    const own = mirror.arrivalOrder();
+    if (inherited === null) return own;
+    return [...inheritedArrival, ...own.filter((uuid) => !inheritedArrivalSet.has(uuid))];
+  };
   let snapshot: { details: unknown; record: LedgerRecord } | null = null;
   let flushed: LedgerRecord[] = [];
   /** The conversation's own share of `flushed` (a fork's base excluded). */
@@ -613,7 +632,7 @@ export async function prepareStoreContext(
     getBranch(leafId: string | null): StoreEntry[] {
       setLastBranch(servedOrder(leafId));
       const records = [...flushed, ...ledger.liveRecords()];
-      return buildBranch(lastBranch, records, snapshot, mirror.arrivalOrder(), reportRide);
+      return buildBranch(lastBranch, records, snapshot, arrivalOrder(), reportRide);
     },
   };
   // The core's swap re-fold hook (duck-typed at the swap site — the
@@ -652,6 +671,7 @@ export async function prepareStoreContext(
     /** Re-fold + re-resolve (call at every load — the ctxFactory pattern). */
     refresh,
     resolvedSnapshot: () => (snapshot === null ? null : { details: snapshot.details }),
+    arrivalOrder,
   };
 }
 

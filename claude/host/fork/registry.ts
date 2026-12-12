@@ -486,6 +486,7 @@ function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): Base
       parentSessionId: sessionId,
       parentDir: storage.dir,
       rows: served.rows,
+      arrival: served.arrival,
       ownRecords: served.records,
       live,
       parentBase,
@@ -520,7 +521,14 @@ function cutFromParent(point: ForkPoint, sessionId: string, io: ForkRowIo): Base
     await sessionLaneSettled(configDir, sessionId);
     await ledgerHealSettled(storage.dir);
     const fold = await foldLedger(storage.fs, storage.dir);
-    return assemble({ rows, records: [...fold.records, ...storage.ledger.liveRecords()] }, knownBase);
+    return assemble(
+      {
+        rows,
+        records: [...fold.records, ...storage.ledger.liveRecords()],
+        arrival: storage.mirror.arrivalOrder(),
+      },
+      knownBase,
+    );
   };
   const base = new Promise<ForkBase | null>((resolve, reject) => {
     io.after(0, () => {
@@ -689,6 +697,7 @@ async function restoreFrom(d: ForkDescriptor, fs: FsAdapter, seen: Set<string>):
     parentDir,
     rows: served.rows,
     records: served.records,
+    arrival: served.arrival,
     parentBase,
   });
   return { base, from: inMemory !== null ? "memory" : "directory" };
@@ -715,6 +724,8 @@ async function parentBaseOf(
 interface ServedState {
   rows: readonly MirroredRow[];
   records: readonly LedgerRecord[];
+  /** The row arrival order the records are placed by. */
+  arrival: readonly string[];
 }
 
 /** A resident conversation's served state through a row, from its memory:
@@ -725,7 +736,11 @@ function servedNow(storage: SessionStorage, sessionId: string, parentLastUuid: s
   if (prepared === null) return undefined;
   const rows = baseRowsOf(storage.mirror, (leafId) => prepared.branchThrough(leafId), parentLastUuid);
   if (rows === null) return null;
-  return { rows, records: [...prepared.recordsRef.flushed, ...storage.ledger.liveRecords()] };
+  return {
+    rows,
+    records: [...prepared.recordsRef.flushed, ...storage.ledger.liveRecords()],
+    arrival: prepared.arrivalOrder(),
+  };
 }
 
 /** The parent's served state from its memory — only when its context is
@@ -786,7 +801,11 @@ async function readServed(
   const prepared = loaded.prepared;
   const rows = baseRowsOf(mirror, (leafId) => prepared.branchThrough(leafId), at.parentLastUuid);
   if (rows === null) return null;
-  return { rows, records: [...prepared.recordsRef.flushed, ...(resident?.ledger.liveRecords() ?? [])] };
+  return {
+    rows,
+    records: [...prepared.recordsRef.flushed, ...(resident?.ledger.liveRecords() ?? [])],
+    arrival: prepared.arrivalOrder(),
+  };
 }
 
 /** Whether a loop's capture already holds a turn of its conversation. */
