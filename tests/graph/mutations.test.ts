@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
 
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { exactlyOneNodePerObservation, GraphInvariantError } from "../../src/graph/invariants.js";
 import {
   applyAttachObservation,
@@ -17,6 +17,7 @@ import {
   MUTATE_WORKING_COPY,
   setClock,
 } from "../../src/graph/mutations.js";
+import { _setBaseLoggerForTest } from "../../src/log.js";
 import type { Importance, Node, NodeId, Observation, ObsId } from "../../src/types.js";
 import { countLines, estimateContentTokens, makeObservation, N_GOAL, SessionOwlGraph } from "../../src/types.js";
 
@@ -631,6 +632,23 @@ describe("assertGraphStructure", () => {
     // unlisted: the record exists but appears in no node's list
     nodeById(g, "n1").observationIds = [];
     expect(() => assertGraphStructure(g, "gate")).toThrow("gate: an observation is not listed under any node");
+  });
+
+  it("logs the ids behind a rejection; the error names the condition only", () => {
+    const g = graphWithNGoal();
+    nodeById(g, "n1").childNodeIds.push("n1596" as NodeId);
+    const sink = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const previous = _setBaseLoggerForTest(sink);
+    try {
+      expect(() => assertGraphStructure(g, "persist_chunk")).toThrow(
+        new GraphInvariantError("persist_chunk: a containment child-link is inconsistent"),
+      );
+    } finally {
+      _setBaseLoggerForTest(previous);
+    }
+    expect(sink.warn).toHaveBeenCalledWith(
+      "graph structure: persist_chunk: a containment child-link is inconsistent — node n1 lists child n1596, which does not exist",
+    );
   });
 
   it("surfaces the specific reason through a mutator's post-condition guard", () => {

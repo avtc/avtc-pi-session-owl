@@ -6,6 +6,7 @@
 // rejected call — which appends no delta), and return the serializable delta
 // that was applied. The append-only log records these deltas as-is for replay.
 
+import { log } from "../log.js";
 import {
   estimateContentTokens,
   type Importance,
@@ -20,11 +21,12 @@ import {
   type SessionOwlGraph,
 } from "../types.js";
 import {
-  childLinksConsistent,
+  childLinkDetail,
+  cycleDetail,
+  detachedObservationDetail,
   dissolvable,
-  everyObservationAttached,
   GraphInvariantError,
-  noCycles,
+  observationParentingDetail,
   observationParentingErrorPendingAware,
 } from "./invariants.js";
 
@@ -115,12 +117,23 @@ export function assertGraphStructure(graph: SessionOwlGraph, what: string): void
   // invariants still hold for every LISTED record, full attachment re-arms at
   // the rebuild's completion.
   const pending = graph.rebuildPending === true;
-  if (!pending && !everyObservationAttached(graph))
-    throw new GraphInvariantError(`${what}: an observation is detached`);
+  if (!pending) {
+    const detached = detachedObservationDetail(graph);
+    if (detached !== null) rejectStructure(what, "an observation is detached", detached);
+  }
   const parenting = observationParentingErrorPendingAware(graph, pending);
-  if (parenting !== null) throw new GraphInvariantError(`${what}: ${parenting}`);
-  if (!childLinksConsistent(graph)) throw new GraphInvariantError(`${what}: a containment child-link is inconsistent`);
-  if (!noCycles(graph)) throw new GraphInvariantError(`${what}: the containment tree has a cycle`);
+  if (parenting !== null) rejectStructure(what, parenting, observationParentingDetail(graph, pending));
+  const link = childLinkDetail(graph);
+  if (link !== null) rejectStructure(what, "a containment child-link is inconsistent", link);
+  const cycle = cycleDetail(graph);
+  if (cycle !== null) rejectStructure(what, "the containment tree has a cycle", cycle);
+}
+
+/** Reject a structurally invalid graph: the violated condition is the
+ *  error's message; the ids involved go to the file log only. */
+function rejectStructure(what: string, condition: string, detail: string | null): never {
+  log.warn(`graph structure: ${what}: ${condition} — ${detail ?? "no detail"}`);
+  throw new GraphInvariantError(`${what}: ${condition}`);
 }
 
 /** The set of node ids reachable under `rootId` (inclusive of rootId). */

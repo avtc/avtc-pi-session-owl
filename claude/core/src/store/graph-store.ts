@@ -12,10 +12,11 @@
 
 import { clearAllDetailsCaches, clearDetailsCache, dropDetailsBucket, type EntryResolver } from "../format/details.js";
 import {
-  childLinksConsistent,
-  everyObservationAttached,
-  exactlyOneNodePerObservation,
-  noCycles,
+  childLinkDetail,
+  cycleDetail,
+  detachedObservationDetail,
+  observationParentingDetail,
+  REQUIRE_LISTED,
 } from "../graph/invariants.js";
 import { type GraphDelta, parseSeq, recomputeRange } from "../graph/mutations.js";
 import { applyDelta } from "../graph/replay.js";
@@ -752,13 +753,13 @@ export async function load(ctx: StoreContext): Promise<LoadResult> {
   //    can reference a sibling node not yet created this batch); this catches a
   //    genuinely corrupt/truncated delta sequence. Structural invariants only
   //    (not nGoal/seed — those hold via seedNGoal). WARN, not throw (tolerant).
-  const structurallyValid =
-    (graph.rebuildPending || everyObservationAttached(graph)) &&
-    (graph.rebuildPending || exactlyOneNodePerObservation(graph)) &&
-    childLinksConsistent(graph) &&
-    noCycles(graph);
-  if (!structurallyValid) {
-    log.warn("graph-store: reconstructed graph failed final structural validation");
+  const violation =
+    (graph.rebuildPending ? null : detachedObservationDetail(graph)) ??
+    (graph.rebuildPending ? null : observationParentingDetail(graph, REQUIRE_LISTED)) ??
+    childLinkDetail(graph) ??
+    cycleDetail(graph);
+  if (violation !== null) {
+    log.warn(`graph-store: reconstructed graph failed final structural validation — ${violation}`);
   }
   if (skippedDeltas > 0 || droppedSuperseded > 0 || rewrappedOrphans > 0) {
     log.warn(

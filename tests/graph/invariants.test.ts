@@ -3,7 +3,10 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  childLinkDetail,
   childLinksConsistent,
+  cycleDetail,
+  detachedObservationDetail,
   dissolvable,
   everyObservationAttached,
   exactlyOneNodePerObservation,
@@ -11,6 +14,7 @@ import {
   isSpecial,
   nGoalInvariants,
   noCycles,
+  observationParentingDetail,
   observationParentingError,
   supersededByCorrelatesState,
   validateGraph,
@@ -203,6 +207,63 @@ describe("reverse-direction consistency", () => {
     const g = validGraph();
     node(g, "n5" as NodeId).childNodeIds = []; // n6 is parented to n5 but n5 no longer lists it
     expect(childLinksConsistent(g)).toBe(false);
+  });
+});
+
+describe("violation details (the file-log naming of a rejection)", () => {
+  it("are null for a well-formed graph", () => {
+    const g = validGraph();
+    expect(detachedObservationDetail(g)).toBeNull();
+    expect(observationParentingDetail(g, false)).toBeNull();
+    expect(childLinkDetail(g)).toBeNull();
+    expect(cycleDetail(g)).toBeNull();
+  });
+
+  it("name the detached observation and its missing parent", () => {
+    const g = validGraph();
+    g.observations.set("o9" as ObsId, obsWith({ id: "o9", parentNode: "n999" as NodeId }));
+    expect(detachedObservationDetail(g)).toBe("observation o9 names parent n999, which does not exist");
+  });
+
+  it("name the node and observation of each parenting failure; a pending rebuild skips the unlisted", () => {
+    const g = validGraph();
+    node(g, "n5" as NodeId).observationIds.push("o404" as ObsId);
+    expect(observationParentingDetail(g, false)).toBe("node n5 lists observation o404, which does not exist");
+    node(g, "n5" as NodeId).observationIds.pop();
+    node(g, "n6" as NodeId).observationIds.push("o2" as ObsId);
+    expect(observationParentingDetail(g, false)).toBe("observation o2 is listed under n5 and n6");
+    node(g, "n6" as NodeId).observationIds.pop();
+    observation(g, "o2" as ObsId).parentNode = "n6" as NodeId;
+    expect(observationParentingDetail(g, false)).toBe("node n5 lists observation o2, whose parent is n6");
+    observation(g, "o2" as ObsId).parentNode = "n5" as NodeId;
+    g.observations.set("o9" as ObsId, obsWith({ id: "o9", parentNode: "n5" as NodeId }));
+    expect(observationParentingDetail(g, false)).toBe("observation o9 (parent n5) is listed under no node");
+    expect(observationParentingDetail(g, true)).toBeNull();
+  });
+
+  it("name the two nodes of an inconsistent child-link, each way it breaks", () => {
+    const g = validGraph();
+    node(g, "n5" as NodeId).childNodeIds.push("n1596" as NodeId); // a container listing a child the graph lacks
+    expect(childLinkDetail(g)).toBe("node n5 lists child n1596, which does not exist");
+    node(g, "n5" as NodeId).childNodeIds.pop();
+    node(g, "n6" as NodeId).parentNode = null;
+    expect(childLinkDetail(g)).toBe("node n5 lists child n6, but it sits at the root");
+    node(g, "n6" as NodeId).parentNode = N_GOAL;
+    expect(childLinkDetail(g)).toBe("node n5 lists child n6, but its parent is nGoal");
+    node(g, "n6" as NodeId).parentNode = "n5" as NodeId;
+    node(g, "n5" as NodeId).childNodeIds = [];
+    expect(childLinkDetail(g)).toBe("node n6 names parent n5, which does not list it");
+    node(g, "n6" as NodeId).parentNode = "n404" as NodeId;
+    expect(childLinkDetail(g)).toBe("node n6 names parent n404, which does not exist");
+  });
+
+  it("name where a parent chain loops or breaks", () => {
+    const g = validGraph();
+    node(g, "n5" as NodeId).parentNode = "n6" as NodeId;
+    node(g, "n6" as NodeId).childNodeIds.push("n5" as NodeId);
+    expect(cycleDetail(g)).toBe("the parent chain from n5 loops back at n5");
+    node(g, "n5" as NodeId).parentNode = "n404" as NodeId;
+    expect(cycleDetail(g)).toBe("the parent chain from n5 reaches n404, which does not exist");
   });
 });
 

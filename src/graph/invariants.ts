@@ -30,10 +30,18 @@ export function isSpecial(id: string): boolean {
  * reference (the node was removed but the obs still points at it).
  */
 export function everyObservationAttached(graph: SessionOwlGraph): boolean {
+  return detachedObservationDetail(graph) === null;
+}
+
+/** The first observation whose parent node does not exist, named (the
+ *  file-log detail of a rejection); null when every observation is attached. */
+export function detachedObservationDetail(graph: SessionOwlGraph): string | null {
   for (const obs of graph.observations.values()) {
-    if (!graph.nodes.has(obs.parentNode)) return false;
+    if (!graph.nodes.has(obs.parentNode)) {
+      return `observation ${obs.id} names parent ${obs.parentNode}, which does not exist`;
+    }
   }
-  return true;
+  return null;
 }
 
 /**
@@ -53,7 +61,7 @@ export function exactlyOneNodePerObservation(graph: SessionOwlGraph): boolean {
  * or an unlisted observation — instead of one conflated message.
  */
 /** The strict-mode flag: every observation must be listed (pending disabled). */
-const REQUIRE_LISTED = false;
+export const REQUIRE_LISTED = false;
 
 export function observationParentingError(graph: SessionOwlGraph): string | null {
   return observationParentingErrorPendingAware(graph, REQUIRE_LISTED);
@@ -64,21 +72,58 @@ export function observationParentingError(graph: SessionOwlGraph): string | null
  *  violation. Every LISTED observation still needs exactly-one-listing and
  *  parent/list agreement. */
 export function observationParentingErrorPendingAware(graph: SessionOwlGraph, allowUnlisted: boolean): string | null {
+  return observationParentingViolation(graph, allowUnlisted)?.error ?? null;
+}
+
+/** The observation-parenting violation named by its ids (the file-log
+ *  detail of a rejection); null when the parenting holds. */
+export function observationParentingDetail(graph: SessionOwlGraph, allowUnlisted: boolean): string | null {
+  return observationParentingViolation(graph, allowUnlisted)?.detail ?? null;
+}
+
+/** The first parenting violation: its condition (`error`) and the ids
+ *  involved (`detail`). */
+function observationParentingViolation(
+  graph: SessionOwlGraph,
+  allowUnlisted: boolean,
+): { error: string; detail: string } | null {
   const ownerOf = new Map<string, Node>();
   for (const node of graph.nodes.values()) {
     for (const obsId of node.observationIds) {
       const obs = graph.observations.get(obsId);
-      if (obs === undefined) return "a node references a missing observation";
-      if (ownerOf.has(obsId)) return "an observation is listed under multiple nodes";
-      if (obs.parentNode !== node.id) return "an observation's parent does not match its listing";
+      if (obs === undefined) {
+        return {
+          error: "a node references a missing observation",
+          detail: `node ${node.id} lists observation ${obsId}, which does not exist`,
+        };
+      }
+      const owner = ownerOf.get(obsId);
+      if (owner !== undefined) {
+        return {
+          error: "an observation is listed under multiple nodes",
+          detail: `observation ${obsId} is listed under ${owner.id} and ${node.id}`,
+        };
+      }
+      if (obs.parentNode !== node.id) {
+        return {
+          error: "an observation's parent does not match its listing",
+          detail: `node ${node.id} lists observation ${obsId}, whose parent is ${obs.parentNode}`,
+        };
+      }
       ownerOf.set(obsId, node);
     }
   }
-  if (ownerOf.size !== graph.observations.size) {
-    // pending mode: unlisted records are the detached pool — their stale
-    // parentNode (the reset voided the old structure; ids may even be
-    // recycled by fresh wrappers) is garbage by design and not inspected
-    if (!allowUnlisted) return "an observation is not listed under any node";
+  // pending mode: unlisted records are the detached pool — their stale
+  // parentNode (the reset voided the old structure; ids may even be
+  // recycled by fresh wrappers) is garbage by design and not inspected
+  if (ownerOf.size !== graph.observations.size && !allowUnlisted) {
+    for (const obs of graph.observations.values()) {
+      if (ownerOf.has(obs.id)) continue;
+      return {
+        error: "an observation is not listed under any node",
+        detail: `observation ${obs.id} (parent ${obs.parentNode}) is listed under no node`,
+      };
+    }
   }
   return null;
 }
@@ -90,19 +135,30 @@ export function observationParentingErrorPendingAware(graph: SessionOwlGraph, al
  * no dangling parents.
  */
 export function childLinksConsistent(graph: SessionOwlGraph): boolean {
+  return childLinkDetail(graph) === null;
+}
+
+/** The first inconsistent containment link, named by its node ids (the
+ *  file-log detail of a rejection); null when every link is consistent. */
+export function childLinkDetail(graph: SessionOwlGraph): string | null {
   for (const node of graph.nodes.values()) {
     for (const childId of node.childNodeIds) {
       const child = graph.nodes.get(childId);
-      if (child === undefined) return false; // phantom child id
-      if (child.parentNode !== node.id) return false; // child does not point back
+      if (child === undefined) return `node ${node.id} lists child ${childId}, which does not exist`;
+      if (child.parentNode !== node.id) {
+        const actual = child.parentNode === null ? "it sits at the root" : `its parent is ${child.parentNode}`;
+        return `node ${node.id} lists child ${childId}, but ${actual}`;
+      }
     }
     if (node.parentNode !== null) {
       const parent = graph.nodes.get(node.parentNode);
-      if (parent === undefined) return false; // parent missing
-      if (!parent.childNodeIds.includes(node.id)) return false; // parent does not list this child
+      if (parent === undefined) return `node ${node.id} names parent ${node.parentNode}, which does not exist`;
+      if (!parent.childNodeIds.includes(node.id)) {
+        return `node ${node.id} names parent ${node.parentNode}, which does not list it`;
+      }
     }
   }
-  return true;
+  return null;
 }
 
 /**
@@ -114,6 +170,12 @@ export function childLinksConsistent(graph: SessionOwlGraph): boolean {
  * circuits any later walk that reaches it.
  */
 export function noCycles(graph: SessionOwlGraph): boolean {
+  return cycleDetail(graph) === null;
+}
+
+/** The first parent chain that loops or breaks, named by its node ids (the
+ *  file-log detail of a rejection); null when containment is a tree. */
+export function cycleDetail(graph: SessionOwlGraph): string | null {
   const DONE = 2; // fully walked, chain reaches the root without looping
   const ON_PATH = 1; // on the current walk
   const status = new Map<string, number>();
@@ -123,17 +185,18 @@ export function noCycles(graph: SessionOwlGraph): boolean {
     let current: string | null = start;
     while (current !== null) {
       const s = status.get(current);
-      if (s === ON_PATH) return false; // revisited a node on this walk → cycle
+      // revisited a node on this walk → cycle
+      if (s === ON_PATH) return `the parent chain from ${start} loops back at ${current}`;
       if (s === DONE) break; // reaches a known-acyclic chain → safe
       status.set(current, ON_PATH);
       path.push(current);
       const node = graph.nodes.get(current as Node["id"]);
-      if (node === undefined) return false;
+      if (node === undefined) return `the parent chain from ${start} reaches ${current}, which does not exist`;
       current = node.parentNode;
     }
     for (const id of path) status.set(id, DONE);
   }
-  return true;
+  return null;
 }
 
 /**

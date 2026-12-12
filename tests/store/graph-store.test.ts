@@ -1555,6 +1555,43 @@ describe("load replay faithfulness (observer create+record batches + builder ops
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("skipped 1 graph delta"));
     warn.mockRestore();
   });
+
+  it("names the violation when the reconstructed graph fails the final structural check", async () => {
+    freshStore();
+    const seed = new SessionOwlGraph({ nodes: new Map(), observations: new Map(), nextObsId: 1, nextNodeId: 3 });
+    seed.nodes.set(
+      "n1" as NodeId,
+      makeNode({
+        id: "n1" as NodeId,
+        summary: "n1",
+        importance: "med",
+        state: "active",
+        parentNode: null,
+        childNodeIds: ["n2" as NodeId],
+        createdAt: "2026-07-29T09:00:00.000Z",
+      }),
+    );
+    seed.nodes.set(
+      "n2" as NodeId,
+      makeNode({
+        id: "n2" as NodeId,
+        summary: "n2",
+        importance: "med",
+        state: "active",
+        parentNode: null,
+        createdAt: "2026-07-29T09:00:00.000Z",
+      }),
+    );
+    const fake = new FakeStore();
+    fake.addCompaction("c1", encodeDetails(seed, null, null));
+    fake.leafId = "c1";
+    const warn = vi.spyOn(log, "warn");
+    await load(fake);
+    expect(warn).toHaveBeenCalledWith(
+      "graph-store: reconstructed graph failed final structural validation — node n1 lists child n2, but it sits at the root",
+    );
+    warn.mockRestore();
+  });
 });
 
 describe("load: snapshot horizon (superseded pre-snapshot records stay dead)", () => {
