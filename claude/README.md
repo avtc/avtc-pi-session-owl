@@ -166,6 +166,12 @@ The defaults keep the observations graph in shape, so when a compaction is trigg
 
 Plugin-spawned agents (session-owl's own included) are ignored, and their compaction is left to Claude Code. `subagentMode` covers all other subagents.
 
+### Background stages on another provider's model
+
+The Observer, Builder and Selector can run on a cheaper or local model while your session stays on Claude. This takes a proxy that routes by model name: [sampling-proxy](https://github.com/avtc/sampling-proxy) (by the same author) keeps your Claude subscription login for Claude models and sends the models you name to other providers. This is optional, and you can use any other proxy that does the same.
+
+Add the model to Claude Code's `modelPicker` setting and it appears in `/owl-settings`. Set `ENABLE_TOOL_SEARCH=true` (see [Tool visibility](#tool-visibility)). Anthropic does not support routing Claude Code to non-Claude models.
+
 ## Conflicts with other mods
 
 Claude Code runs every plugin's `session.compact` hook; when two mods both answer compaction, the session's summary is contested. Session Owl detects this at every start — it fingerprints the loaded plugins' declared events (the same surface `claude plugin validate` prints), watches for foreign compaction answers and compaction-shaped session rows, and when it finds a conflict it stays dormant: no observations are collected, compaction falls through to the native or foreign handler, and the widget shows a paused line:
