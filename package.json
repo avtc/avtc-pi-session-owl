@@ -60,7 +60,7 @@
   },
   "dependencies": {
     "avtc-pi-logger": "^1.0.5",
-    "avtc-pi-settings-ui": "^1.0.16"
+    "avtc-pi-settings-ui": "^1.0.18"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.0",
