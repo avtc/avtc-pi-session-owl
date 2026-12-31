@@ -692,6 +692,64 @@ describe("runBackfill — the over-cap bootstrap seam", () => {
 });
 
 describe("helpers/bootstrap.mjs — compaction-boundary logical edges", () => {
+  test("a rerun over several compactions parents each summary at the row its boundary follows", async () => {
+    const run = promisify(execFile);
+    const tmp = tempDir("owl-boot-multi-compact");
+    const t = join(tmp, "t.jsonl");
+    const cfg = join(tmp, "cfg");
+    const user = (uuid: string, parentUuid: string | null, content: string): Record<string, unknown> => ({
+      uuid,
+      parentUuid,
+      type: "user",
+      message: { role: "user", content },
+    });
+    const boundary = (uuid: string, logicalParentUuid: string): Record<string, unknown> => ({
+      uuid,
+      parentUuid: null,
+      logicalParentUuid,
+      type: "system",
+      subtype: "compact_boundary",
+    });
+    const write = (rows: Record<string, unknown>[], leafUuid: string): void =>
+      writeFileSync(t, [...rows, { type: "last-prompt", leafUuid }].map((r) => JSON.stringify(r)).join("\n"), "utf8");
+    const helper = join(__dirname, "..", "..", "helpers", "bootstrap.mjs");
+    const args = [helper, t, "--config-dir", cfg, "--session-id", "sess-m", "--live-path"];
+    // the live session captured every conversation row but the summaries —
+    // the engine never delivers those
+    write(
+      [user("a-1", null, "one"), user("a-2", "a-1", "two"), user("b-1", "a-2", "three"), user("b-2", "b-1", "four")],
+      "b-2",
+    );
+    await run(process.execPath, args);
+    write(
+      [
+        user("a-1", null, "one"),
+        user("a-2", "a-1", "two"),
+        boundary("cut-1", "a-2"),
+        user("mem-1", "cut-1", "# Memory\nfirst"),
+        user("b-1", "mem-1", "three"),
+        user("b-2", "b-1", "four"),
+        boundary("cut-2", "b-2"),
+        user("mem-2", "cut-2", "# Memory\nsecond"),
+      ],
+      "mem-2",
+    );
+    const second = await run(process.execPath, args);
+    expect(JSON.parse(second.stderr.trim().split("\n").pop() ?? "{}").rows).toBe(2); // the two summaries
+    const sessDir = join(cfg, "session-owl", "sessions", "sess-m");
+    const parents = new Map<string, string | null>();
+    for (const f of readdirSync(sessDir).filter((x) => /^m\d+-[0-9a-f]+\.jsonl$/.test(x))) {
+      for (const l of readFileSync(join(sessDir, f), "utf8").split("\n")) {
+        if (l.length === 0) continue;
+        const r = JSON.parse(l) as { uuid: string; parentUuid: string | null };
+        parents.set(r.uuid, r.parentUuid);
+      }
+    }
+    expect(parents.get("mem-1")).toBe("a-2");
+    // never at mem-1: that would drop b-1 and b-2 off the served branch
+    expect(parents.get("mem-2")).toBe("b-2");
+  }, 30_000);
+
   test("a boundary-parented row resolves through the skipped chrome onto the rewound branch", async () => {
     const run = promisify(execFile);
     const tmp = tempDir("owl-boot");

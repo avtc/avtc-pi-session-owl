@@ -239,7 +239,7 @@ const mirrored = new Set();
 function resolveParent(uuid) {
   let cur = uuid;
   const seen = new Set();
-  while (cur !== null && !mirrored.has(cur) && !seen.has(cur) && fileEdges.has(cur)) {
+  while (cur !== null && !mirrored.has(cur) && !knownUuids.has(cur) && !seen.has(cur) && fileEdges.has(cur)) {
     seen.add(cur);
     cur = fileEdges.get(cur) ?? null;
   }
