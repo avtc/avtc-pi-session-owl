@@ -13,7 +13,6 @@
 // modules.
 import type { Register } from "claude-code";
 import {
-  clearPendingCompact,
   clearPendingCompactForSession,
   OWL_COMPACT_DISABLED_TEXT,
   OWL_PAUSED_REASON,
@@ -40,8 +39,11 @@ import {
 import { buildViewerTree, setViewerContent, VIEWER_PANE_ID } from "../host/commands/viewer.js";
 import {
   clearAgentCompactFiringForSession,
+  dropAgentCompact,
   firePendingAgentCompact,
   serveOwlCompactCall,
+  takeYieldedTurn,
+  yieldTurnToPendingCompact,
 } from "../host/compaction/agent-compact.js";
 import { OWL_COMPACT_FULL_NAME } from "../host/compaction/agent-compact-spec.js";
 import {
@@ -53,6 +55,7 @@ import {
 } from "../host/compaction/budget-free.js";
 import { type CompactEvent, compactionTakeover } from "../host/compaction/hook.js";
 import { setRematExpectation } from "../host/compaction/remat.js";
+import { clearTurnOpener, isDeliveryTurn, noteTurnOpener } from "../host/compaction/turn-opener.js";
 import { recomputePauseSet, runConflictActivation } from "../host/conflicts/activation.js";
 import { recordBWitness, recordFoldList } from "../host/conflicts/channel-a-prime.js";
 import { handlePluginRegisterEnvelope, recordLiveOutcome, resetWaveLiveHits } from "../host/conflicts/channel-b.js";
@@ -1382,6 +1385,8 @@ async function isPluginSpawnedLoop(agentId: string): Promise<boolean> {
 async function onSessionAppend($: any, e: AnyEvent, next: Next) {
   armAll($);
   try {
+    // who opens the next turn is read off its row (see onTurnStart)
+    if (e && typeof (e as { agentId?: unknown }).agentId === "undefined") noteTurnOpener(e);
     // Channel C — the integrity net: a door-"compaction" row inside an
     // owl-active window of this session is a foreign override (the hit
     // adjudicates its row; re-ingest is inert). Runs even while paused
@@ -1550,6 +1555,7 @@ async function teardownSessions(opts: { flush: boolean }): Promise<void> {
   // durability before teardown: any still-buffered ledger records (a run
   // that outlived its last turn flush) are written, THEN the assemblies go
   if (opts.flush) await flushAllSessionStorage();
+  clearTurnOpener();
   releaseAllCaptures();
   releaseAllForks();
   releaseAllClaims();
@@ -1829,16 +1835,56 @@ async function* onTurnStep($: any, e: AnyEvent, next: any) {
   return r;
 }
 
-/** When the main conversation's turn last started — the agent-compact
- *  continuation's redundancy check (a steer the user typed during the
- *  compaction starts a turn there; the continuation then never submits). */
+/** When the main conversation's turn last started, whoever opened it — the
+ *  agent-compact fire's "another turn took the boundary" check. */
 let mainTurnStartedAt = 0;
 
-async function onTurnStart(_$: any, e: AnyEvent, next: Next) {
-  if (e && typeof (e as { agentId?: unknown }).agentId === "undefined") {
-    mainTurnStartedAt = Date.now();
+/** When a turn the PERSON opened last started — the agent-compact
+ *  continuation's redundancy check (a steer the user typed during the
+ *  compaction starts a turn there; the continuation then never submits). */
+let userTurnStartedAt = 0;
+
+/** Whether the main conversation's context sits below the agent-compact
+ *  setting's floor (no floor, or an unknown fill = never). */
+function belowAgentCompactFloor(key: string): boolean {
+  const { thresholdK } = parseAgentCompactValue(state.getOwlAgentCompact());
+  if (thresholdK === null) return false;
+  const tokens = contextTokensFor(key);
+  return tokens !== null && tokens > 0 && Math.round(tokens / 1000) < thresholdK;
+}
+
+/** Whether owl stays out of compaction: disabled, or conflict-paused. */
+function isOwlDormant(): boolean {
+  return (
+    !state.isOwlEnabled() ||
+    isConflictPaused(() => ({ enabled: state.isOwlEnabled(), ignoreConflicts: state.isOwlIgnoreConflicts() }))
+  );
+}
+
+async function onTurnStart($: any, e: AnyEvent, next: Next) {
+  if (!e || typeof (e as { agentId?: unknown }).agentId !== "undefined") return next(e);
+  mainTurnStartedAt = Date.now();
+  const { text, turnId } = e as { text?: unknown; turnId?: unknown };
+  const delivery = typeof text === "string" && isDeliveryTurn(text);
+  if (!delivery) userTurnStartedAt = mainTurnStartedAt;
+  const r = await next(e);
+  // a queued delivery took the boundary the pending agent-initiated
+  // compaction was scheduled for: its turn yields before the model request
+  const sessionId = state.getCurrentSession();
+  if (delivery && sessionId !== null && typeof turnId === "string" && !isOwlDormant()) {
+    try {
+      const key = state.conversationKey(sessionId, null);
+      await yieldTurnToPendingCompact(key, turnId, parseAgentCompactValue(state.getOwlAgentCompact()), {
+        turnAbort: (input) => $.turn.abort(input),
+        clockAfter: (ms, cb) => $.clock.after(ms, cb),
+        log: (message) => log.info(message),
+        belowFloor: () => belowAgentCompactFloor(key),
+      });
+    } catch (err) {
+      report("yielding a queued turn to the compaction failed", err);
+    }
   }
-  return next(e);
+  return r;
 }
 
 async function onTurnComplete($: any, e: AnyEvent, next: Next) {
@@ -1858,30 +1904,25 @@ async function onTurnComplete($: any, e: AnyEvent, next: Next) {
       if (fireSessionId !== null) {
         const fireKey = state.conversationKey(fireSessionId, null);
         const turnReason = (e as { reason?: unknown }).reason;
+        // a queued delivery's turn cancelled for this compaction completes
+        // as "aborted" too: that boundary is the one to fire at
+        const yielded = takeYieldedTurn(fireKey, (e as { turnId?: unknown }).turnId);
         // a turn the user interrupted (or one an API error or a refusal
         // ended) drops the request whole — no compaction, no continuation:
         // the user decides what comes next. A dormant owl never fires — and
         // never KEEPS the request: a residual entry must not fire a stale
         // compaction after a re-enable
-        if (
-          (typeof turnReason === "string" && turnReason !== "answer") ||
-          !state.isOwlEnabled() ||
-          isConflictPaused(() => ({ enabled: state.isOwlEnabled(), ignoreConflicts: state.isOwlIgnoreConflicts() }))
-        ) {
-          clearPendingCompact(fireKey);
+        if ((typeof turnReason === "string" && turnReason !== "answer" && !yielded) || isOwlDormant()) {
+          dropAgentCompact(fireKey);
         } else {
           compactionFiring = firePendingAgentCompact(fireKey, parseAgentCompactValue(state.getOwlAgentCompact()), {
             sessionCompact: (input) => $.session.compact(input),
             promptSubmit: (input) => $.prompt.submit(input),
             clockAfter: (ms, cb) => $.clock.after(ms, cb),
             log: (message) => log.info(message),
-            belowFloor: () => {
-              const fireSetting = parseAgentCompactValue(state.getOwlAgentCompact());
-              if (fireSetting.thresholdK === null) return false;
-              const tokens = contextTokensFor(fireKey);
-              return tokens !== null && tokens > 0 && Math.round(tokens / 1000) < fireSetting.thresholdK;
-            },
-            userTurnStartedSince: (ts: number) => mainTurnStartedAt > ts,
+            belowFloor: () => belowAgentCompactFloor(fireKey),
+            turnStartedSince: (ts: number) => mainTurnStartedAt > ts,
+            userTurnStartedSince: (ts: number) => userTurnStartedAt > ts,
           });
         }
       }
@@ -2966,6 +3007,8 @@ export function _resetRegisterForTest(): void {
   lastStartSurface = null;
   lastFiredAssistantByKey.clear();
   mainTurnStartedAt = 0;
+  userTurnStartedAt = 0;
+  clearTurnOpener();
   compactClaims.clear();
   settingsPaneSurface = "keyboard";
 }

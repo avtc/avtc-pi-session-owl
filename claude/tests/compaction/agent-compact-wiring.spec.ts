@@ -139,6 +139,61 @@ describe("owl_compact fire at turn.complete", () => {
     await vi.waitFor(() => expect(h.promptSubmits.length).toBe(1), { timeout: 3000, interval: 25 });
   });
 
+  /** Open a turn the way the engine does: its row, then turn.start. */
+  async function openTurn(turnId: string, text: string, door: string, origin: Record<string, unknown>): Promise<void> {
+    await h.dispatch("session.append", {
+      uuid: `row-${turnId}`,
+      parentUuid: null,
+      door,
+      origin,
+      message: { type: "user", role: "user", content: [{ type: "text", text }] },
+    });
+    await h.dispatch("turn.start", { turnId, text });
+  }
+
+  test.each([
+    ["a background task's notification", "prompt", { kind: "task-notification" }],
+    ["another session's message", "prompt", { kind: "peer" }],
+    ["a teammate's message", "note", { kind: "engine" }],
+  ])("%s that took the boundary yields it: cancel, compact, continue", async (_name, door, origin) => {
+    await schedule();
+    h.rejectNextCompact(
+      "session-owl: $.session.compact: a turn is running (t-2); the conversation compacts between turns, so call it from turn.complete or later",
+    );
+    await h.dispatch("turn.complete", { turnId: "t-1", reason: "answer", answer: "done", isAborted: false });
+    await openTurn("t-2", "a delivery", door, origin);
+    expect(h.turnAborts.calls).toEqual([{ turnId: "t-2" }]);
+    expect(h.sessionCompacts).toEqual([]);
+    await h.dispatch("turn.complete", { turnId: "t-2", reason: "aborted", answer: "", isAborted: true });
+    await vi.waitFor(() => expect(h.sessionCompacts).toEqual([{ instructions: "the plan" }]));
+    await vi.waitFor(() => expect(h.promptSubmits.length).toBe(1), { timeout: 3000, interval: 25 });
+  });
+
+  test("a turn the person opened is never cancelled: it runs, and its boundary compacts", async () => {
+    await schedule();
+    h.rejectNextCompact("session-owl: $.session.compact: a turn is in flight; the conversation compacts between turns");
+    await h.dispatch("turn.complete", { turnId: "t-1", reason: "answer", answer: "done", isAborted: false });
+    await settleTimers(); // the refusal answers long before a person's turn ends
+    await openTurn("t-2", "one more thing", "prompt", { kind: "composer" });
+    expect(h.turnAborts.calls).toEqual([]);
+    await h.dispatch("turn.complete", { turnId: "t-2", reason: "answer", answer: "sure", isAborted: false });
+    await vi.waitFor(() => expect(h.sessionCompacts).toEqual([{ instructions: "the plan" }]));
+  });
+
+  test("without a pending request a delivery's turn runs", async () => {
+    await openTurn("t-2", "a delivery", "prompt", { kind: "task-notification" });
+    expect(h.turnAborts.calls).toEqual([]);
+  });
+
+  test("a delivery's turn after the compaction does not take the continuation's place", async () => {
+    await schedule();
+    await h.dispatch("turn.complete", { turnId: "t-1", reason: "answer", answer: "done", isAborted: false });
+    await vi.waitFor(() => expect(h.sessionCompacts).toHaveLength(1));
+    clearPendingCompactForSession(SESSION); // the harness's compact runs no takeover
+    await openTurn("t-2", "a delivery", "prompt", { kind: "task-notification" });
+    await vi.waitFor(() => expect(h.promptSubmits.length).toBe(1), { timeout: 3000, interval: 25 });
+  });
+
   test.each(["aborted", "error", "refusal"])(
     "a turn that ended %s drops the request — no compaction, no continuation",
     async (reason) => {

@@ -12,6 +12,7 @@ import {
   clearPendingCompactForSession,
   compactNotesFor,
   consumePendingCompact,
+  deferPendingCompact,
   OWL_COMPACT_AGENT_LABEL,
   OWL_COMPACT_DISABLED_TEXT,
   OWL_COMPACT_SCHEDULED_TEXT,
@@ -110,6 +111,26 @@ describe("compactNotesFor origin resolution", () => {
     const aged = peekPendingCompact("n1c");
     if (aged !== null) aged.ts = Date.now() - 30 * 60 * 1000;
     expect(compactNotesFor("n1c", "the plan")).toEqual([{ text: "the plan", origin: "agent" }]);
+  });
+
+  it("a deferred request renders however late another compaction runs (it waits on purpose)", () => {
+    setPendingCompact("n1d", "the plan");
+    const request = peekPendingCompact("n1d");
+    if (request === null) throw new Error("nothing pending");
+    request.ts = Date.now() - 30 * 60 * 1000;
+    deferPendingCompact("n1d", request);
+    expect(compactNotesFor("n1d", undefined)).toEqual([{ text: "the plan", origin: "agent" }]);
+  });
+
+  it("deferring keeps a newer request, and restores one already consumed", () => {
+    setPendingCompact("n1e", "old");
+    const old = consumePendingCompact("n1e");
+    if (old === null) throw new Error("nothing pending");
+    deferPendingCompact("n1e", old);
+    expect(peekPendingCompact("n1e")).toMatchObject({ notes: "old", deferred: true });
+    setPendingCompact("n1e", "new");
+    deferPendingCompact("n1e", old);
+    expect(consumePendingCompact("n1e")?.notes).toBe("new");
   });
 
   it("typed instructions render as user origin when no request waits", () => {

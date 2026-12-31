@@ -81,6 +81,10 @@ export interface CompactNotes {
 export interface PendingCompactRequest {
   notes: string;
   ts: number;
+  /** The request's own turn boundary passed without a compaction because
+   *  another turn took it: the request waits for the next one, and its notes
+   *  stay current however long that takes. */
+  deferred: boolean;
 }
 
 /** The stash key on pi: one conversation per process (subagents are their
@@ -92,7 +96,13 @@ const pending = new Map<string, PendingCompactRequest>();
 /** Stash (or replace — the latest call wins) the pending request for a
  *  conversation key. */
 export function setPendingCompact(key: string, notes: string): void {
-  pending.set(key, { notes, ts: Date.now() });
+  pending.set(key, { notes, ts: Date.now(), deferred: false });
+}
+
+/** Keep a request for the next turn boundary (another turn took its own).
+ *  Restores one a failed compaction already consumed. */
+export function deferPendingCompact(key: string, request: PendingCompactRequest): void {
+  pending.set(key, { ...(pending.get(key) ?? request), deferred: true });
 }
 
 /** Read the pending request without consuming it. */
@@ -126,7 +136,8 @@ export function clearPendingCompactForSession(sessionId: string): void {
 /** A pending request older than this never renders in a compaction it did
  *  not fire: an entry that somehow survived its turn boundary (a blocked
  *  fire, a pass-through race) must not surface as Continue instructions in a
- *  LATER compaction. The user's typed instructions are never affected. */
+ *  LATER compaction. A deferred request is exempt — it survived on purpose.
+ *  The user's typed instructions are never affected. */
 const STALE_PENDING_MS = 10 * 60 * 1000;
 
 /** Resolve the notes a compaction renders, the user's leading: the
@@ -143,7 +154,7 @@ export function compactNotesFor(key: string, userInstructions: string | undefine
   if (typed !== null && !firedByRequest) {
     notes.push({ text: typed, origin: "user" });
   }
-  if (request !== null && (firedByRequest || Date.now() - request.ts <= STALE_PENDING_MS)) {
+  if (request !== null && (firedByRequest || request.deferred || Date.now() - request.ts <= STALE_PENDING_MS)) {
     notes.push({ text: request.notes, origin: "agent" });
   }
   return notes;
