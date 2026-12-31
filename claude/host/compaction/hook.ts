@@ -24,7 +24,11 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 // cut aligns by message-bearing branch position, falling back to the whole
 // branch when the views disagree (pi's cut-not-found rule).
 import type { SessionCompacted, SessionCompactSkipped, SessionMessage } from "claude-code";
-import { type CompactNotes, compactNotesFor } from "../../core/src/compaction/agent-compact-core.js";
+import {
+  type CompactNotes,
+  compactNotesFor,
+  peekPendingCompact,
+} from "../../core/src/compaction/agent-compact-core.js";
 import { renderSummary } from "../../core/src/compaction/summary.js";
 import { extractTouchedFiles } from "../../core/src/compaction/touched-files.js";
 import { ledgerToStageUsages } from "../../core/src/compaction/usage-map.js";
@@ -483,6 +487,11 @@ async function runGate(
  *  the engine HOLDS the result and installs it at the next real compaction
  *  only if the conversation still holds what it ran over. */
 async function precomputeTakeover(deps: CompactionHookDeps): Promise<TakeoverOutcome> {
+  if (peekPendingCompact(deps.key) !== null) {
+    // the agent's notes wait for the real compaction: a result held from now
+    // would be installed there without them
+    return { kind: "skip", result: buildSkip("session-owl precompute skipped: continue notes are waiting") };
+  }
   const handle = acquireOrSkip(deps.key, "select");
   if (handle === null) {
     return { kind: "skip", result: buildSkip("session-owl precompute skipped: a background run is in flight") };

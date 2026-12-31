@@ -23,6 +23,7 @@ import {
   type AgentCompactFireDeps,
   clearAgentCompactFiringForSession,
   firePendingAgentCompact,
+  OWL_COMPACT_NOTES_KEPT_TEXT,
   OWL_COMPACT_SUBAGENT_TEXT,
   serveOwlCompactCall,
   takeYieldedTurn,
@@ -42,7 +43,7 @@ describe("serveOwlCompactCall", () => {
   it("schedules: stashes and answers the scheduled text", () => {
     const outcome = serveOwlCompactCall(
       { continue_notes: "wrap up the refactor" },
-      { setting: on, contextTokensK: null, key: "k", agentId: null },
+      { setting: on, contextTokensK: null, key: "k", agentId: null, subagentsCompactHere: true },
     );
     expect(outcome).toEqual({ text: OWL_COMPACT_SCHEDULED_TEXT, error: false });
     expect(peekPendingCompact("k")?.notes).toBe("wrap up the refactor");
@@ -52,7 +53,13 @@ describe("serveOwlCompactCall", () => {
   it("refuses when the setting is off", () => {
     const outcome = serveOwlCompactCall(
       { continue_notes: "x" },
-      { setting: parseAgentCompactValue("off"), contextTokensK: null, key: "k", agentId: null },
+      {
+        setting: parseAgentCompactValue("off"),
+        contextTokensK: null,
+        key: "k",
+        agentId: null,
+        subagentsCompactHere: true,
+      },
     );
     expect(outcome).toEqual({ text: OWL_COMPACT_DISABLED_TEXT, error: true });
     expect(peekPendingCompact("k")).toBeNull();
@@ -62,17 +69,31 @@ describe("serveOwlCompactCall", () => {
     const setting = parseAgentCompactValue("on>40k");
     const outcome = serveOwlCompactCall(
       { continue_notes: "x" },
-      { setting, contextTokensK: 25, key: "k", agentId: null },
+      { setting, contextTokensK: 25, key: "k", agentId: null, subagentsCompactHere: true },
     );
     expect(outcome.text).toBe("compaction not scheduled: context at 25k is below the user set 40k threshold");
     expect(outcome.error).toBe(true);
     expect(peekPendingCompact("k")).toBeNull();
   });
 
-  it("refuses a subagent loop (a plugin cannot start a subagent's compaction) and stashes nothing", () => {
+  it("a subagent's notes are kept for its automatic compaction (the latest call wins), and it is told so", () => {
+    const deps = { setting: on, contextTokensK: null, key: "k|ag-1", agentId: "ag-1", subagentsCompactHere: true };
+    expect(serveOwlCompactCall({ continue_notes: "first" }, deps)).toEqual({
+      text: OWL_COMPACT_NOTES_KEPT_TEXT,
+      error: false,
+    });
+    serveOwlCompactCall({ continue_notes: "second" }, deps);
+    expect(OWL_COMPACT_NOTES_KEPT_TEXT).toBe(
+      "notes kept: your context compacts automatically when it fills up, and the summary will carry them — continue your work; call again to replace them",
+    );
+    expect(peekPendingCompact("k|ag-1")).toMatchObject({ notes: "second", deferred: true });
+    clearPendingCompact("k|ag-1");
+  });
+
+  it("a subagent whose compaction owl does not render is refused, and nothing is stashed", () => {
     const outcome = serveOwlCompactCall(
       { continue_notes: "x" },
-      { setting: on, contextTokensK: null, key: "k|ag-1", agentId: "ag-1" },
+      { setting: on, contextTokensK: null, key: "k|ag-1", agentId: "ag-1", subagentsCompactHere: false },
     );
     expect(outcome).toEqual({ text: OWL_COMPACT_SUBAGENT_TEXT, error: true });
     expect(OWL_COMPACT_SUBAGENT_TEXT).toBe(
@@ -85,7 +106,7 @@ describe("serveOwlCompactCall", () => {
     const setting = parseAgentCompactValue("on>40k");
     const outcome = serveOwlCompactCall(
       { continue_notes: "x" },
-      { setting, contextTokensK: null, key: "k", agentId: null },
+      { setting, contextTokensK: null, key: "k", agentId: null, subagentsCompactHere: true },
     );
     expect(outcome.error).toBe(false);
     clearPendingCompact("k");

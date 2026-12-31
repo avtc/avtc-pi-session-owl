@@ -445,22 +445,25 @@ describe("compact-reminder-threshold type (compactReminder's custom settings typ
     expect(typeDef.parse("100", ctx)).toBe("100K");
     expect(typeDef.parse(" 350k ", ctx)).toBe("350K");
     expect(typeDef.parse("off", ctx)).toBe("off");
-    for (const input of ["0", "", "abc", "-5", "1.5"]) expect(typeDef.parse(input, ctx)).toBeUndefined();
+    expect(typeDef.parse("-70", ctx)).toBe("-70K");
+    expect(typeDef.parse("-120k", ctx)).toBe("-120K");
+    for (const input of ["0", "-0", "", "abc", "--5", "1.5"]) expect(typeDef.parse(input, ctx)).toBeUndefined();
   });
 
   it("prefills the custom input with the bare number", () => {
     expect(typeDef.toInputPrefill?.("350K", ctx)).toBe("350");
+    expect(typeDef.toInputPrefill?.("-70K", ctx)).toBe("-70");
     expect(typeDef.toInputPrefill?.("off", ctx)).toBe("");
   });
 
-  it("the setting ships 800K, and every preset is one the reminder understands", () => {
+  it("the setting ships -70K, and every preset is one the reminder understands", () => {
     const row = SESSION_OWL_SCHEMA.settings.find((s) => s.id === "compactReminder");
-    expect(row?.defaultValue).toBe("800K");
-    const presets = ["off", "200K", "400K", "600K", "800K"];
+    expect(row?.defaultValue).toBe("-70K");
+    const presets = ["off", "200K", "400K", "600K", "800K", "-200K", "-100K", "-70K", "-50K"];
     expect(row?.presets).toEqual(presets);
     for (const preset of presets) {
       expect(typeDef.parse(preset, ctx)).toBe(preset);
-      expect(parseCompactReminder(preset)).toBe(preset === "off" ? null : Number.parseInt(preset, 10) * 1000);
+      expect(parseCompactReminder(preset) === null).toBe(preset === "off");
     }
   });
 });

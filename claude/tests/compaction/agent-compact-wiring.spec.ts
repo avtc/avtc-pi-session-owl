@@ -13,8 +13,9 @@ import {
   OWL_COMPACT_SCHEDULED_TEXT,
   peekPendingCompact,
 } from "../../core/src/compaction/agent-compact-core.js";
-import { OWL_COMPACT_SUBAGENT_TEXT } from "../../host/compaction/agent-compact.js";
+import { OWL_COMPACT_NOTES_KEPT_TEXT, OWL_COMPACT_SUBAGENT_TEXT } from "../../host/compaction/agent-compact.js";
 import { OWL_COMPACT_FULL_NAME } from "../../host/compaction/agent-compact-spec.js";
+import * as state from "../../host/state.js";
 import { createHarness } from "../helpers/harness.js";
 
 const SESSION = "sess-ac-wiring";
@@ -54,10 +55,33 @@ describe("owl_compact serve", () => {
     expect(peekPendingCompact(SESSION)?.notes).toBe("the plan");
   });
 
-  test("a subagent loop is refused with the reason, and nothing is stashed", async () => {
+  test("a subagent's notes are kept under its own conversation, and fire nothing at its turn end", async () => {
     const out = await h.dispatch("tool.call", {
       tool: OWL_COMPACT_FULL_NAME,
       tool_use_id: "u-ac2",
+      agentId: "ag-1",
+      continue_notes: "the plan",
+    });
+    expect(out).toEqual({ result: OWL_COMPACT_NOTES_KEPT_TEXT });
+    expect(peekPendingCompact(`${SESSION}|ag-1`)?.notes).toBe("the plan");
+    await h.dispatch("turn.complete", {
+      agentId: "ag-1",
+      turnId: "a-1",
+      reason: "answer",
+      answer: "",
+      isAborted: false,
+    });
+    await h.dispatch("turn.complete", { turnId: "t-1", reason: "answer", answer: "done", isAborted: false });
+    await settleTimers();
+    expect(h.sessionCompacts).toEqual([]);
+    expect(peekPendingCompact(`${SESSION}|ag-1`)?.notes).toBe("the plan");
+  });
+
+  test("with session-owl off for subagents the call is refused", async () => {
+    state.setOwlSubagentMode("disabled");
+    const out = await h.dispatch("tool.call", {
+      tool: OWL_COMPACT_FULL_NAME,
+      tool_use_id: "u-ac2b",
       agentId: "ag-1",
       continue_notes: "the plan",
     });
@@ -208,33 +232,80 @@ describe("owl_compact fire at turn.complete", () => {
 });
 
 describe("the compaction reminder after a model step", () => {
-  const NOTE =
-    "The context holds 850K of 1M tokens. Please schedule a compaction with owl_compact at a moment that suits your work.";
-  const step = (index: number, agentId?: string) =>
-    h.dispatch("turn.step", { turnId: "t-1", index, model: "m", ...(agentId === undefined ? {} : { agentId }) });
+  // the shipped setting: 70K before the window is full
+  const main = (held: string) =>
+    `The context holds ${held} of 1M tokens. Please schedule a compaction with owl_compact at a moment that suits your work.`;
+  const note = (text: string, agentId?: string) => ({
+    message: { type: "user", content: [{ type: "text", text }] },
+    ...(agentId === undefined ? {} : { agentId }),
+  });
+  const step = (index: number) => h.dispatch("turn.step", { turnId: "t-1", index, model: "m" });
 
   test("the step that reaches the setting appends one note; a compaction arms the next", async () => {
     h.sessionUsageApi.set(1_000_000);
-    h.sessionUsageApi.setTokens(700_000);
+    h.sessionUsageApi.setTokens(929_999);
     await step(0);
     expect(h.sessionAppends).toEqual([]);
-    h.sessionUsageApi.setTokens(850_000);
+    h.sessionUsageApi.setTokens(930_000);
     await step(1);
     await step(2);
-    expect(h.sessionAppends).toEqual([{ message: { type: "user", content: [{ type: "text", text: NOTE }] } }]);
+    expect(h.sessionAppends).toEqual([note(main("930K"))]);
     h.sessionUsageApi.setTokens(40_000);
     await step(3);
-    h.sessionUsageApi.setTokens(850_000);
+    h.sessionUsageApi.setTokens(950_000);
     await step(4);
-    expect(h.sessionAppends).toHaveLength(2);
+    expect(h.sessionAppends).toEqual([note(main("930K")), note(main("950K"))]);
   });
 
-  test("a subagent's step never reminds, and a failed context read stays quiet", async () => {
-    h.sessionUsageApi.set(1_000_000);
-    h.sessionUsageApi.setTokens(850_000);
-    await step(0, "ag-1");
+  test("a failed context read stays quiet", async () => {
     h.sessionUsageApi.set(null, new Error("no reading"));
-    await step(1);
+    await step(0);
+    expect(h.sessionAppends).toEqual([]);
+  });
+
+  /** A subagent's step whose request was answered over `tokens` by `model`. */
+  async function agentStep(model: string, tokens: number): Promise<void> {
+    const usage = {
+      model,
+      input_tokens: 10,
+      cache_read_input_tokens: tokens - 30,
+      cache_creation_input_tokens: 10,
+      output_tokens: 10,
+    };
+    // the harness hands the event back as the step's result
+    await h.dispatch("turn.step", { turnId: "a-1", index: 0, model, agentId: "ag-1", usage });
+  }
+
+  test("a subagent on the main conversation's model is asked for its notes, in its own conversation", async () => {
+    h.sessionUsageApi.set(1_000_000);
+    h.sessionUsageApi.setTokens(50_000);
+    await step(0); // the main loop names the session's model and its window
+    await agentStep("m", 900_000);
+    expect(h.sessionAppends).toEqual([]);
+    await agentStep("m", 940_000);
+    await agentStep("m", 945_000);
+    expect(h.sessionAppends).toEqual([
+      note(
+        "The context holds 940K of 1M tokens and compacts automatically when it fills up. Please leave your continue notes with owl_compact at a moment that suits your work.",
+        "ag-1",
+      ),
+    ]);
+  });
+
+  test("another model's window is unknown: nothing to count back from", async () => {
+    h.sessionUsageApi.set(1_000_000);
+    h.sessionUsageApi.setTokens(50_000);
+    await step(0);
+    await agentStep("other-model", 940_000);
+    expect(h.sessionAppends).toEqual([]);
+  });
+
+  test("with session-owl off for subagents none is asked", async () => {
+    state.setOwlSubagentMode("disabled");
+    h.sessionUsageApi.set(1_000_000);
+    h.sessionUsageApi.setTokens(50_000);
+    await step(0);
+    await agentStep("m", 940_000);
     expect(h.sessionAppends).toEqual([]);
   });
 });

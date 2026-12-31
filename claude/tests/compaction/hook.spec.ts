@@ -10,7 +10,12 @@ import type { SessionMessage } from "claude-code";
 // selected-root, enabled re-checked between phases) → render → snapshot
 // persist BEFORE the answer → answer. Failure anywhere ⇒ {skip} + notify.
 import { beforeEach, describe, expect, test } from "vitest";
-import { setPendingCompact } from "../../core/src/compaction/agent-compact-core.js";
+import {
+  consumePendingCompact,
+  keepCompactNotes,
+  peekPendingCompact,
+  setPendingCompact,
+} from "../../core/src/compaction/agent-compact-core.js";
 import { DEFAULT_CONFIG, type SessionOwlConfig } from "../../core/src/config/schema.js";
 import { clearDetailsCache } from "../../core/src/format/details.js";
 import { cloneLedger, EMPTY_LEDGER } from "../../core/src/store/codecs.js";
@@ -898,6 +903,15 @@ describe("compaction takeover — precompute (the ready-render branch)", () => {
     expect(outcome.kind).toBe("skip");
   });
 
+  test("waiting continue notes ⇒ {skip}: a held render would install without them", async () => {
+    const h = makeHarness();
+    h.store.observerFrontier = "e4"; // otherwise render-ready
+    keepCompactNotes("sess-c", "finish the parser");
+    const outcome = await compactionTakeover({ trigger: "precompute", messages: EVENT.messages }, h.deps);
+    expect(outcome.kind).toBe("skip");
+    expect(consumePendingCompact("sess-c")?.notes).toBe("finish the parser");
+  });
+
   test("backlog present ⇒ {skip} — the real compaction runs the full gate", async () => {
     const h = makeHarness(); // frontier null ⇒ the whole branch is unobserved
     const outcome = await compactionTakeover({ trigger: "precompute", messages: EVENT.messages }, h.deps);
@@ -940,6 +954,22 @@ describe("compaction takeover — scoping + instructions", () => {
     expect(rendered).toContain("## Continue instructions you have sent before executing compaction");
     expect(rendered).not.toContain("## Continue instructions from user");
     expect(rendered.split("finish the parser").length - 1).toBe(1);
+  });
+});
+
+describe("compaction takeover — a subagent's kept notes", () => {
+  test("its automatic compaction carries them, however long ago they were left", async () => {
+    const h = makeHarness({ key: "sess-c|ag-7" });
+    h.deps.runs.runObserver = async () => {}; // the default one checks the main conversation's lock
+    keepCompactNotes("sess-c|ag-7", "finish the parser");
+    const kept = peekPendingCompact("sess-c|ag-7");
+    if (kept !== null) kept.ts = Date.now() - 60 * 60 * 1000;
+    const outcome = await compactionTakeover({ trigger: "auto", agentId: "ag-7", messages: EVENT.messages }, h.deps);
+    expect(outcome.kind).toBe("answer");
+    const rendered = JSON.stringify(outcome);
+    expect(rendered).toContain("## Continue instructions you have sent before executing compaction");
+    expect(rendered).toContain("finish the parser");
+    expect(peekPendingCompact("sess-c|ag-7")).toBeNull();
   });
 });
 

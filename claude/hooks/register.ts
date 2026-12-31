@@ -18,7 +18,7 @@ import {
   OWL_PAUSED_REASON,
   parseAgentCompactValue,
 } from "../core/src/compaction/agent-compact-core.js";
-import { rearmCompactReminder } from "../core/src/compaction/compact-reminder.js";
+import { rearmCompactRemindersForSession } from "../core/src/compaction/compact-reminder.js";
 import { getSessionOwlSettings } from "../core/src/config/schema.js";
 import { log } from "../core/src/log.js";
 import { captureAppend, getCapture, releaseAllCaptures, releaseCapture } from "../host/capture/append-handler.js";
@@ -145,7 +145,7 @@ import {
   releaseSessionStorage,
 } from "../host/storage/session-storage.js";
 import { newestAssistantUuid, shouldFireBoundary } from "../host/triggers/boundary-gate.js";
-import { contextTokensFor, recordMeasure, seedWindow } from "../host/triggers/context.js";
+import { contextTokensFor, recordMeasure, seedWindow, windowFor } from "../host/triggers/context.js";
 import { onStepBoundary, onTurnCompleteBoundary } from "../host/triggers/eval.js";
 import { abortActiveFor, abortAllForSessionEnd, awaitIdle } from "../host/triggers/run-locks.js";
 import { composeBand, decideBand } from "../host/widget/band.js";
@@ -1553,7 +1553,7 @@ async function teardownSessions(opts: { flush: boolean }): Promise<void> {
   if (endedSessionId !== null) {
     clearPendingCompactForSession(endedSessionId);
     clearAgentCompactFiringForSession(endedSessionId);
-    rearmCompactReminder(state.conversationKey(endedSessionId, null));
+    rearmCompactRemindersForSession(endedSessionId);
   }
   await state.sessionEndBody();
   // durability before teardown: any still-buffered ledger records (a run
@@ -1836,34 +1836,63 @@ async function* onTurnStep($: any, e: AnyEvent, next: any) {
     clockAfter,
   }) as unknown as AsyncGenerator<AnyEvent, AnyEvent>;
   const r = yield* relay;
-  if (e && typeof (e as { agentId?: unknown }).agentId === "undefined") {
-    try {
-      const sessionId = state.getCurrentSession();
-      if (sessionId !== null && !isOwlDormant()) {
-        await remindToCompact(state.conversationKey(sessionId, null), getSessionOwlSettings(), {
-          contextFill: async () => {
-            try {
-              const { context } = await $.session.usage();
-              // the engine measures itself only between turns; the floor
-              // owl_compact checks reads this fresher figure too
-              if (typeof context.tokens === "number") {
-                recordMeasure(sessionId, { window: context.window, tokens: context.tokens });
-              }
-              return { tokens: context.tokens ?? null, window: context.window ?? null };
-            } catch (err) {
-              log.info(`context read after a step failed — no compaction reminder now: ${errText(err)}`);
-              return { tokens: null, window: null };
+  try {
+    const sessionId = state.getCurrentSession();
+    const agentId =
+      e && typeof (e as { agentId?: unknown }).agentId === "string" ? (e as { agentId: string }).agentId : null;
+    if (sessionId !== null && !isOwlDormant() && (agentId === null || (await isRemindedSubagent(agentId)))) {
+      await remindToCompact(state.conversationKey(sessionId, agentId), getSessionOwlSettings(), {
+        subagent: agentId !== null,
+        contextFill: async () => {
+          // the engine measures only the main conversation: a subagent's fill
+          // is what its own request was answered over, and its window is
+          // known only while it runs on the main conversation's model
+          if (agentId !== null) return subagentFill(r, windowFor(sessionId));
+          try {
+            const { context } = await $.session.usage();
+            // the engine measures itself only between turns; the floor
+            // owl_compact checks reads this fresher figure too
+            if (typeof context.tokens === "number") {
+              recordMeasure(sessionId, { window: context.window, tokens: context.tokens });
             }
-          },
-          appendNote: (text) => $.session.append({ message: { type: "user", content: [{ type: "text", text }] } }),
-          log: (message) => log.info(message),
-        });
-      }
-    } catch (err) {
-      report("compaction reminder failed", err);
+            return { tokens: context.tokens ?? null, window: context.window ?? null };
+          } catch (err) {
+            log.info(`context read after a step failed — no compaction reminder now: ${errText(err)}`);
+            return { tokens: null, window: null };
+          }
+        },
+        appendNote: (text) =>
+          $.session.append({
+            message: { type: "user", content: [{ type: "text", text }] },
+            ...(agentId === null ? {} : { agentId }),
+          }),
+        log: (message) => log.info(message),
+      });
     }
+  } catch (err) {
+    report("compaction reminder failed", err);
   }
   return r;
+}
+
+/** Whether a subagent is asked for its compaction notes: one of the session's
+ *  own (no plugin's machinery), while owl renders subagents' compactions. */
+async function isRemindedSubagent(agentId: string): Promise<boolean> {
+  return !state.subagentsFullyDisabled() && !bridge.isMachineryLoop(agentId) && !(await isPluginSpawnedLoop(agentId));
+}
+
+/** A subagent's context after a step: the tokens its request was answered
+ *  over plus the answer (unknown when the step carried no usage). */
+function subagentFill(step: AnyEvent, mainWindow: number | null): { tokens: number | null; window: number | null } {
+  const usage = (step as { usage?: Partial<Record<string, unknown>> | null } | undefined)?.usage;
+  if (usage === null || usage === undefined) return { tokens: null, window: null };
+  const count = (field: string): number => (typeof usage[field] === "number" ? (usage[field] as number) : 0);
+  const tokens =
+    count("input_tokens") +
+    count("cache_read_input_tokens") +
+    count("cache_creation_input_tokens") +
+    count("output_tokens");
+  return { tokens: tokens > 0 ? tokens : null, window: usage.model === state.getSessionModel() ? mainWindow : null };
 }
 
 /** When the main conversation's turn last started, whoever opened it — the
@@ -2447,7 +2476,7 @@ async function onToolCall($: any, e: AnyEvent, next: Next) {
     }
   }
   // The owl_compact serve: validate against the live setting, the calling
-  // loop (subagents are refused) and the context floor, stash the notes for this conversation, and answer
+  // loop and the context floor, stash the notes for this conversation, and answer
   // in-band (a throw would be SKIPPED by the engine — the model would read
   // its generic no-hook-answered fallback). Nothing here compacts: the
   // fire waits for the turn boundary (see onTurnComplete).
@@ -2472,8 +2501,11 @@ async function onToolCall($: any, e: AnyEvent, next: Next) {
         contextTokensK: tokens !== null && tokens > 0 ? Math.round(tokens / 1000) : null,
         key,
         agentId,
+        subagentsCompactHere: !state.subagentsFullyDisabled(),
       });
-      diag(`owl_compact serve: key=${key} outcome=${outcome.error ? "refused" : "scheduled"}`);
+      diag(
+        `owl_compact serve: key=${key} outcome=${outcome.error ? "refused" : agentId === null ? "scheduled" : "notes kept"}`,
+      );
       return outcome.error ? { deny: outcome.text } : { result: outcome.text };
     } catch (err) {
       report("owl_compact serve failed", err);

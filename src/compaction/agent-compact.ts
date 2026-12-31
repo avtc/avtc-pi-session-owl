@@ -10,7 +10,7 @@
 
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { getSessionOwlSettings, isSubagentSession } from "../config/schema.js";
+import { getSessionOwlSettings } from "../config/schema.js";
 import { isConflictPaused } from "../conflicts/pause.js";
 import { log } from "../log.js";
 import {
@@ -29,7 +29,7 @@ import {
   peekPendingCompact,
   setPendingCompact,
 } from "./agent-compact-core.js";
-import { rearmCompactReminder, takeCompactReminder } from "./compact-reminder.js";
+import { compactReminderText, rearmCompactReminder, takeCompactReminder } from "./compact-reminder.js";
 
 /** The owl_compact parameters: one required, unbounded string. */
 const OWL_COMPACT_PARAMS = Type.Object({
@@ -119,6 +119,11 @@ export interface FollowUpSender {
   ) => unknown;
 }
 
+/** The slice the reminder needs: sending, and the tools this agent has. */
+export interface ReminderSender extends FollowUpSender {
+  getActiveTools: () => string[];
+}
+
 /** The deferred follow-up: resume text delivered as the extension's own
  *  message — the session shows and stores it under the extension's name, the
  *  model reads it the way it reads a user message — queued so
@@ -133,37 +138,45 @@ function sendFollowUp(pi: FollowUpSender, text: string, ctx: ExtensionContext): 
         log.info("continuation follow-up skipped: the user's own message owns the continuation");
         return;
       }
-      pi.sendMessage(
-        { customType: OWN_MESSAGE_TYPE, content: text, display: SHOWN },
-        { deliverAs: "followUp", triggerTurn: STARTS_A_TURN },
-      );
     } catch (err) {
       log.error(`continuation follow-up failed: ${err instanceof Error ? err.message : String(err)}`);
+      return;
     }
+    submitFollowUp(pi, text);
   }, FOLLOWUP_DEFER_MS);
 }
 
-/** Who the reminder comes from: pi hands the model an extension's message the
- *  way it hands a user's, so the text itself says it is not one. */
-const REMINDER_SENDER = "Note from the session-owl extension, not from the user:";
+/** Send the follow-up now. */
+function submitFollowUp(pi: FollowUpSender, text: string): void {
+  try {
+    pi.sendMessage(
+      { customType: OWN_MESSAGE_TYPE, content: text, display: SHOWN },
+      { deliverAs: "followUp", triggerTurn: STARTS_A_TURN },
+    );
+  } catch (err) {
+    log.error(`continuation follow-up failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
 
 /** After a model step: when the context reached the compactReminder setting,
- *  ask the agent once to schedule a compaction. A step that called tools gets
+ *  ask the agent once to schedule a compaction, as the extension's own
+ *  message (the way the continuation goes out). A step that called tools gets
  *  it as a steer, before the next model request; after a run's last step it
- *  waits for the next prompt instead of starting a turn nobody asked for. A
- *  subagent is never asked: ending its turn to compact would end its run. */
-export function remindCompactAtTurnEnd(ctx: ExtensionContext, pi: FollowUpSender, calledTools: boolean): void {
-  if (isSubagentSession() || typeof ctx.getContextUsage !== "function") return;
+ *  waits for the next prompt instead of starting a turn nobody asked for. An
+ *  agent that does not have the owl_compact tool is never asked. */
+export function remindCompactAtTurnEnd(ctx: ExtensionContext, pi: ReminderSender, calledTools: boolean): void {
+  if (typeof ctx.getContextUsage !== "function" || !pi.getActiveTools().includes(OWL_COMPACT_TOOL)) return;
   const usage = ctx.getContextUsage();
   const reminder = takeCompactReminder(
     OWL_COMPACT_KEY,
     { tokens: usage?.tokens ?? null, window: usage?.contextWindow ?? null },
     getSessionOwlSettings(),
+    compactReminderText,
   );
   if (reminder === null) return;
   try {
     pi.sendMessage(
-      { customType: OWN_MESSAGE_TYPE, content: `${REMINDER_SENDER}\n${reminder}`, display: SHOWN },
+      { customType: OWN_MESSAGE_TYPE, content: reminder, display: SHOWN },
       { deliverAs: calledTools ? "steer" : "nextTurn", triggerTurn: calledTools },
     );
     log.info(`compaction reminder sent: ${reminder}`);
@@ -195,6 +208,10 @@ function runEndedInError(ctx: ExtensionContext): boolean {
   return false;
 }
 
+/** The run modes whose process ends with its prompt (a json-mode subagent, a
+ *  plain -p run): what is still open when the settlement returns is lost. */
+const ONE_PROMPT_MODES: ReadonlySet<string> = new Set(["json", "print"]);
+
 /** Fire the pending agent-initiated compaction at the settled boundary. No
  *  pending request = a no-op (the plain agent_settled of every run). A run
  *  the user aborted (Escape) or one an error ended drops the request whole —
@@ -203,7 +220,10 @@ function runEndedInError(ctx: ExtensionContext): boolean {
  *  the stash when the compaction runs. The followUp resumes the agent ONLY
  *  when the compaction stood: a user abort (cancel), an unavailable
  *  service/provider, or any other failure ends the flow without a
- *  continuation — the session stays where the failure left it. */
+ *  continuation — the session stays where the failure left it. In a mode
+ *  whose process ends with its prompt the settlement waits for the compaction
+ *  and hands pi the continuation at once, so the run goes on to its result
+ *  instead of exiting mid-compaction. */
 export async function firePendingCompactAtSettled(
   ctx: ExtensionContext,
   pi: FollowUpSender,
@@ -236,17 +256,26 @@ export async function firePendingCompactAtSettled(
         return;
       }
     }
-    ctx.compact({
-      customInstructions: pending.notes,
-      onComplete: () => sendFollowUp(pi, OWL_COMPACT_CONTINUE_PROMPT, ctx),
-      onError: (err: Error) => {
-        log.warn(`agent-initiated compaction failed (no continuation): ${err.message}`);
-        // a compact that never reached the compaction hook (nothing to
-        // compact, already compacted), a user cancel, or a provider failure:
-        // drop the request and continue nothing
-        clearPendingCompact(OWL_COMPACT_KEY);
-      },
-    });
+    const onePrompt = ONE_PROMPT_MODES.has(ctx.mode);
+    const fire = (ended: () => void): void =>
+      ctx.compact({
+        customInstructions: pending.notes,
+        onComplete: () => {
+          if (onePrompt) submitFollowUp(pi, OWL_COMPACT_CONTINUE_PROMPT);
+          else sendFollowUp(pi, OWL_COMPACT_CONTINUE_PROMPT, ctx);
+          ended();
+        },
+        onError: (err: Error) => {
+          log.warn(`agent-initiated compaction failed (no continuation): ${err.message}`);
+          // a compact that never reached the compaction hook (nothing to
+          // compact, already compacted), a user cancel, or a provider failure:
+          // drop the request and continue nothing
+          clearPendingCompact(OWL_COMPACT_KEY);
+          ended();
+        },
+      });
+    if (onePrompt) await new Promise<void>(fire);
+    else fire(() => {});
   } catch (err) {
     log.warn(
       `agent-initiated compaction rejected (no continuation): ${err instanceof Error ? err.message : String(err)}`,

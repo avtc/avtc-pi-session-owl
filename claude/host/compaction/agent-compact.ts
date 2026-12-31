@@ -20,6 +20,7 @@
 import {
   clearPendingCompact,
   deferPendingCompact,
+  keepCompactNotes,
   OWL_COMPACT_CONTINUE_PROMPT,
   OWL_COMPACT_DISABLED_TEXT,
   OWL_COMPACT_SCHEDULED_TEXT,
@@ -31,14 +32,21 @@ import {
 import {
   type CompactReminderSettings,
   type ContextFill,
+  compactNotesReminderText,
+  compactReminderText,
   parseCompactReminder,
   rearmCompactReminder,
   takeCompactReminder,
 } from "../../core/src/compaction/compact-reminder.js";
 
 /** The tool result when a subagent calls owl_compact: the engine's compact
- *  call takes no agentId, so a plugin cannot start a subagent's compaction —
- *  the loop is told to carry on instead of waiting for one. */
+ *  call always compacts the main conversation, so a plugin cannot start a
+ *  subagent's — its notes wait for the automatic one. */
+export const OWL_COMPACT_NOTES_KEPT_TEXT =
+  "notes kept: your context compacts automatically when it fills up, and the summary will carry them — continue your work; call again to replace them";
+
+/** The tool result for a subagent whose automatic compaction is not owl's
+ *  (session-owl is off for subagents): its notes would reach no summary. */
 export const OWL_COMPACT_SUBAGENT_TEXT =
   "compaction not scheduled: subagent compaction can't be triggered by a plugin yet — continue your work";
 
@@ -82,10 +90,10 @@ export interface YieldTurnDeps extends Pick<AgentCompactFireDeps, "clockAfter" |
   turnAbort: (input: { turnId: string }) => Promise<unknown>;
 }
 
-/** The tool.call serve: validate against the live setting, the calling loop
- *  (main conversation only) and the context floor, stash the notes for the
- *  conversation, and answer. Nothing here compacts — the fire waits for the
- *  turn boundary. */
+/** The tool.call serve: validate against the live setting and the context
+ *  floor, stash the notes for the calling conversation, and answer. Nothing
+ *  here compacts — the main conversation's fire waits for the turn boundary,
+ *  and a subagent's notes for its automatic compaction. */
 export function serveOwlCompactCall(
   input: { continue_notes?: unknown },
   deps: {
@@ -97,13 +105,18 @@ export function serveOwlCompactCall(
     key: string;
     /** The calling loop's agentId; null for the main conversation. */
     agentId: string | null;
+    /** Whether owl renders subagents' compactions (subagentMode is not off). */
+    subagentsCompactHere: boolean;
   },
 ): { text: string; error: boolean } {
   if (deps.key === "" || deps.setting.mode === "off") {
     return { text: OWL_COMPACT_DISABLED_TEXT, error: true };
   }
+  const notes = typeof input.continue_notes === "string" ? input.continue_notes : "";
   if (deps.agentId !== null) {
-    return { text: OWL_COMPACT_SUBAGENT_TEXT, error: true };
+    if (!deps.subagentsCompactHere) return { text: OWL_COMPACT_SUBAGENT_TEXT, error: true };
+    keepCompactNotes(deps.key, notes);
+    return { text: OWL_COMPACT_NOTES_KEPT_TEXT, error: false };
   }
   if (
     deps.setting.thresholdK !== null &&
@@ -112,7 +125,6 @@ export function serveOwlCompactCall(
   ) {
     return { text: owlCompactBelowFloorText(deps.contextTokensK, deps.setting.thresholdK), error: true };
   }
-  const notes = typeof input.continue_notes === "string" ? input.continue_notes : "";
   setPendingCompact(deps.key, notes);
   return { text: OWL_COMPACT_SCHEDULED_TEXT, error: false };
 }
@@ -300,15 +312,17 @@ export function firePendingAgentCompact(
   return true;
 }
 
-/** After a main-conversation model step: when the context reached the
- *  compactReminder setting, append a note asking the agent once to schedule a
- *  compaction. The engine delivers it with the next model request, inside the
- *  running turn, under the plugin's name ("not from the user"). */
+/** After a model step: when the context reached the compactReminder setting,
+ *  append a note asking the agent once to schedule a compaction (a subagent:
+ *  to leave its notes for the automatic one). The engine delivers it with the
+ *  next model request, inside the running turn, under the plugin's name. */
 export async function remindToCompact(
   key: string,
   settings: CompactReminderSettings,
   deps: {
-    /** `$.session.usage()`'s context figure. */
+    /** Whether the conversation is a subagent's. */
+    subagent: boolean;
+    /** The conversation's fill after the step. */
     contextFill: () => Promise<ContextFill>;
     /** `$.session.append(...)` — the note. */
     appendNote: (text: string) => Promise<unknown>;
@@ -316,7 +330,8 @@ export async function remindToCompact(
   },
 ): Promise<void> {
   if (parseCompactReminder(settings.compactReminder) === null) return;
-  const reminder = takeCompactReminder(key, await deps.contextFill(), settings);
+  const compose = deps.subagent ? compactNotesReminderText : compactReminderText;
+  const reminder = takeCompactReminder(key, await deps.contextFill(), settings, compose);
   if (reminder === null) return;
   try {
     await deps.appendNote(reminder);

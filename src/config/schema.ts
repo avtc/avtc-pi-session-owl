@@ -58,8 +58,9 @@ export interface SessionOwlConfig {
    *  registered; on = the agent may schedule a compaction with continue
    *  notes; "on>Nk" = only above Nk tokens of context. */
   agentCompact: string;
-  /** The context size ("NK") at which the agent is reminded, once per
-   *  compaction, to schedule one; "off" = never. */
+  /** The context size ("NK", or "-NK" = N thousand before the model's window
+   *  is full) at which the agent is reminded, once per compaction, to
+   *  schedule one; "off" = never. */
   compactReminder: string;
   observerMode: "on-threshold" | "on-compaction";
   builderMode: "on-compaction" | "each-N-observations" | "on-session-context-threshold" | "on-root-view-threshold";
@@ -153,7 +154,7 @@ const DEFAULT_TOOL_RESULT_TOKEN_BUDGET = 6000;
 const MIN_TOOL_RESULT_TOKEN_BUDGET = 512;
 const DEFAULT_FAST_PATH = true;
 const DEFAULT_AGENT_COMPACT = "on";
-const DEFAULT_COMPACT_REMINDER = "800K";
+const DEFAULT_COMPACT_REMINDER = "-70K";
 
 /** Canonical agent-compact threshold form: `on>NK` (e.g. `on>40K`). No leading zero. */
 const AGENT_COMPACT_THRESHOLD_REGEX = /^on>([1-9]\d*)K$/;
@@ -190,21 +191,22 @@ export const AGENT_COMPACT_THRESHOLD_TYPE = agentCompactThresholdType;
 registerTypeDefinition(agentCompactThresholdType);
 
 /** The compactReminder setting's type: `off` or a size in thousands of
- *  tokens — `100K`, or a bare number ("100") canonicalized to `100K`.
- *  Invalid input returns undefined; the gate resets to default. */
+ *  tokens — `100K`, or `-100K` counted back from the model's window; a bare
+ *  number ("100", "-100") is canonicalized to that form. Invalid input
+ *  returns undefined; the gate resets to default. */
 export const COMPACT_REMINDER_TYPE: TypeDefinition<string> = {
   id: "compact-reminder-threshold",
   valueType: "string",
   parse: (input) => {
     const text = input.trim();
     if (text.toLowerCase() === "off") return "off";
-    const size = /^([1-9]\d*)K?$/i.exec(text);
+    const size = /^(-?[1-9]\d*)K?$/i.exec(text);
     return size === null ? undefined : `${size[1]}K`;
   },
   format: (value) => value,
   toInputPrefill: (value) => (value === "off" ? "" : value.replace(/K$/, "")),
   supportsCustomValues: true,
-  errorMessage: "Enter a compaction reminder threshold (e.g. 300)",
+  errorMessage: "Enter a compaction reminder threshold (e.g. 300 or -50)",
 };
 
 registerTypeDefinition(COMPACT_REMINDER_TYPE);
@@ -428,10 +430,11 @@ const SETTINGS: readonly SettingSchema[] = [
   }),
   setting("compactReminder", {
     label: "Compaction reminder",
-    description: "Session context size at which the agent is asked, once, to schedule a compaction. off = never.",
+    description:
+      "Session context size at which the agent is asked, once, to schedule a compaction; -50K = 50K before the model's context window is full. off = never.",
     type: "compact-reminder-threshold",
     defaultValue: DEFAULT_CONFIG.compactReminder,
-    presets: ["off", "200K", "400K", "600K", "800K"],
+    presets: ["off", "200K", "400K", "600K", "800K", "-200K", "-100K", "-70K", "-50K"],
   }),
   setting("renderMode", {
     label: "Render mode",
@@ -824,14 +827,6 @@ export function initSessionOwlSettings(
   return handle;
 }
 
-/** Whether this process is a pi subagent's own session. pi runs under Node
- *  (`process` exists); the Claude hooks sandbox may not expose it — the read
- *  degrades to the root session there. */
-export function isSubagentSession(): boolean {
-  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
-  return env?.PI_SUBAGENT_PARENT_PID !== undefined;
-}
-
 /** session-owl subagent policy (self-applied): in a subagent child session — marked by
  *  PI_SUBAGENT_PARENT_PID, set by avtc-pi-subagent on every spawn (fresh and fork,
  *  nested included) — the config's own `subagentMode` decides the child's effective
@@ -844,7 +839,10 @@ export function isSubagentSession(): boolean {
  *  env blob cascades verbatim (nobody rewrites it at spawn; the policy
  *  self-applies here, next to the schema it reads). */
 function applySubagentPolicy(config: SessionOwlConfig): SessionOwlConfig {
-  if (!isSubagentSession()) return config;
+  // pi runs under Node (`process` exists); the Claude hooks sandbox may not
+  // expose it — the read degrades to the root-session no-op there
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  if (env?.PI_SUBAGENT_PARENT_PID === undefined) return config;
   if (config.subagentMode === "disabled") return { ...config, enabled: false };
   if (config.subagentMode === "on-compaction") return { ...config, observerMode: "on-compaction" };
   return config;

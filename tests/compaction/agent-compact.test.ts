@@ -182,6 +182,61 @@ describe("firePendingCompactAtSettled", () => {
     vi.useRealTimers();
   });
 
+  it.each(["json", "print"])(
+    "%s mode holds the settlement until the compaction ends, and continues at once",
+    async (mode) => {
+      setAgentCompact("on");
+      peekSet("the plan");
+      const ctx = { ...makeCtx(null), mode };
+      const pi = makePi();
+      let settled = false;
+      const firing = firePendingCompactAtSettled(
+        ctx as unknown as Parameters<typeof firePendingCompactAtSettled>[0],
+        pi,
+        false,
+      ).then(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(ctx.compact).toHaveBeenCalledTimes(1);
+      expect(settled).toBe(false);
+      const options = ctx.compact.mock.calls[0]?.[0] as { onComplete: () => void };
+      options.onComplete();
+      expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+      await firing;
+    },
+  );
+
+  it("json mode lets the run end when the compaction failed", async () => {
+    setAgentCompact("on");
+    peekSet("the plan");
+    const ctx = { ...makeCtx(null), mode: "json" };
+    const pi = makePi();
+    const firing = firePendingCompactAtSettled(
+      ctx as unknown as Parameters<typeof firePendingCompactAtSettled>[0],
+      pi,
+      false,
+    );
+    await Promise.resolve();
+    const options = ctx.compact.mock.calls[0]?.[0] as { onError: (err: Error) => void };
+    options.onError(new Error("nothing to compact"));
+    await firing;
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    expect(peekPendingCompact(OWL_COMPACT_KEY)).toBeNull();
+  });
+
+  it.each(["tui", "rpc"])("%s mode settles at once: the process stays for the compaction", async (mode) => {
+    setAgentCompact("on");
+    peekSet("the plan");
+    const ctx = { ...makeCtx(null), mode };
+    await firePendingCompactAtSettled(
+      ctx as unknown as Parameters<typeof firePendingCompactAtSettled>[0],
+      makePi(),
+      false,
+    );
+    expect(ctx.compact).toHaveBeenCalledTimes(1);
+  });
+
   it("onError clears the stash and sends NO continuation (a failed compact stays failed)", () => {
     vi.useFakeTimers();
     setAgentCompact("on");
@@ -302,8 +357,10 @@ function peekSet(notes: string): void {
 describe("remindCompactAtTurnEnd", () => {
   type Ctx = Parameters<typeof remindCompactAtTurnEnd>[0];
   const TEXT =
-    "Note from the session-owl extension, not from the user:\n" +
     "The context holds 650K of 1M tokens. Please schedule a compaction with owl_compact at a moment that suits your work.";
+
+  const WITH_TOOL = ["bash", "owl_compact"];
+  const makePi = (tools: string[]) => ({ sendMessage: vi.fn(), getActiveTools: () => tools });
 
   function ctxAt(tokens: number | null): Ctx {
     return { getContextUsage: () => ({ tokens, contextWindow: 1_000_000, percent: null }) } as unknown as Ctx;
@@ -322,7 +379,7 @@ describe("remindCompactAtTurnEnd", () => {
   });
 
   it("steers the running agent once, in the extension's own name", () => {
-    const pi = { sendMessage: vi.fn() };
+    const pi = makePi(WITH_TOOL);
     remindCompactAtTurnEnd(ctxAt(500_000), pi, true);
     expect(pi.sendMessage).not.toHaveBeenCalled();
     remindCompactAtTurnEnd(ctxAt(650_000), pi, true);
@@ -336,7 +393,7 @@ describe("remindCompactAtTurnEnd", () => {
   });
 
   it("after a run's last step it waits for the next prompt instead of starting a turn", () => {
-    const pi = { sendMessage: vi.fn() };
+    const pi = makePi(WITH_TOOL);
     remindCompactAtTurnEnd(ctxAt(650_000), pi, false);
     expect(pi.sendMessage).toHaveBeenCalledWith(
       { customType: "session-owl", content: TEXT, display: true },
@@ -344,22 +401,29 @@ describe("remindCompactAtTurnEnd", () => {
     );
   });
 
-  it("an unknown fill, or a subagent's session, is never reminded", () => {
-    const pi = { sendMessage: vi.fn() };
-    remindCompactAtTurnEnd(ctxAt(null), pi, true);
+  it("a subagent's own session is reminded like any other", () => {
     vi.stubEnv("PI_SUBAGENT_PARENT_PID", "1");
+    const pi = makePi(WITH_TOOL);
     remindCompactAtTurnEnd(ctxAt(650_000), pi, true);
+    expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("an unknown fill, or an agent without the tool, is never reminded", () => {
+    const pi = makePi(WITH_TOOL);
+    remindCompactAtTurnEnd(ctxAt(null), pi, true);
     expect(pi.sendMessage).not.toHaveBeenCalled();
+    const without = makePi(["bash"]);
+    remindCompactAtTurnEnd(ctxAt(650_000), without, true);
+    expect(without.sendMessage).not.toHaveBeenCalled();
   });
 
   it("a failed delivery is tried again at the next step", () => {
-    const failing = {
-      sendMessage: vi.fn(() => {
-        throw new Error("stale context");
-      }),
-    };
+    const failing = makePi(WITH_TOOL);
+    failing.sendMessage.mockImplementation(() => {
+      throw new Error("stale context");
+    });
     remindCompactAtTurnEnd(ctxAt(650_000), failing, true);
-    const pi = { sendMessage: vi.fn() };
+    const pi = makePi(WITH_TOOL);
     remindCompactAtTurnEnd(ctxAt(650_000), pi, true);
     expect(pi.sendMessage).toHaveBeenCalledTimes(1);
   });

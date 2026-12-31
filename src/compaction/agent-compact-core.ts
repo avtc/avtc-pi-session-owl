@@ -81,9 +81,9 @@ export interface CompactNotes {
 export interface PendingCompactRequest {
   notes: string;
   ts: number;
-  /** The request's own turn boundary passed without a compaction because
-   *  another turn took it: the request waits for the next one, and its notes
-   *  stay current however long that takes. */
+  /** The request waits on purpose, however long that takes: another turn took
+   *  its own turn boundary, or nothing can fire it and the next automatic
+   *  compaction is the one to carry its notes. */
   deferred: boolean;
 }
 
@@ -97,6 +97,12 @@ const pending = new Map<string, PendingCompactRequest>();
  *  conversation key. */
 export function setPendingCompact(key: string, notes: string): void {
   pending.set(key, { notes, ts: Date.now(), deferred: false });
+}
+
+/** Keep a conversation's notes (the latest call wins) for whatever
+ *  compaction comes next, when none can be fired for it. */
+export function keepCompactNotes(key: string, notes: string): void {
+  pending.set(key, { notes, ts: Date.now(), deferred: true });
 }
 
 /** Keep a request for the next turn boundary (another turn took its own).
