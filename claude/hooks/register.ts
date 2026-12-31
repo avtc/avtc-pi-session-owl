@@ -59,6 +59,7 @@ import {
 import { type CompactEvent, compactionTakeover } from "../host/compaction/hook.js";
 import { setRematExpectation } from "../host/compaction/remat.js";
 import { clearTurnOpener, isDeliveryTurn, noteTurnOpener } from "../host/compaction/turn-opener.js";
+import { compactionWindow, configuredCompactionWindow } from "../host/compaction/window.js";
 import { recomputePauseSet, runConflictActivation } from "../host/conflicts/activation.js";
 import { recordBWitness, recordFoldList } from "../host/conflicts/channel-a-prime.js";
 import { handlePluginRegisterEnvelope, recordLiveOutcome, resetWaveLiveHits } from "../host/conflicts/channel-b.js";
@@ -1760,6 +1761,22 @@ const lastFiredAssistantByKey = new Map<string, string | null>();
 
 // --- turns ------------------------------------------------------------------------
 
+/** Capture a conversation's initial prompt at its boundary (idempotent). A
+ *  store that outlasts one wait is no failure — a subagent woken right after
+ *  it handed off reads its memory back from disk: the load runs on, and the
+ *  next boundary captures. */
+async function captureInitialPromptAtBoundary(key: string, sessionId: string, agentId: string | null): Promise<void> {
+  try {
+    await getBinding(key, sessionId, agentId).captureInitialPromptForTurn();
+  } catch (err) {
+    if (err instanceof StoreLoadingError || err instanceof state.SupersededError) {
+      log.info(`initial-prompt capture [${key}] waits for the next boundary: ${errText(err)}`);
+      return;
+    }
+    report("initial-prompt capture failed", err);
+  }
+}
+
 async function* onTurnStep($: any, e: AnyEvent, next: any) {
   // The main loop's resolved model — the freshest truth about what the
   // session actually serves. turn.step carries the model as the engine
@@ -1814,11 +1831,7 @@ async function* onTurnStep($: any, e: AnyEvent, next: any) {
         // (pi parity — a subagent process starts its session seeded). Owl's
         // own stage loops never reach this branch (the registry predicate).
         if (boundaryAgentId !== null && state.isOwlEnabled() && !state.isBootstrapBlocked()) {
-          try {
-            await getBinding(boundaryKey, boundarySessionId, boundaryAgentId).captureInitialPromptForTurn();
-          } catch (err) {
-            report("initial-prompt capture failed", err);
-          }
+          await captureInitialPromptAtBoundary(boundaryKey, boundarySessionId, boundaryAgentId);
         }
         onStepBoundary(getBinding(boundaryKey, boundarySessionId, boundaryAgentId).triggerDeps(), {
           agentId: boundaryAgentId ?? undefined,
@@ -1844,10 +1857,24 @@ async function* onTurnStep($: any, e: AnyEvent, next: any) {
       await remindToCompact(state.conversationKey(sessionId, agentId), getSessionOwlSettings(), {
         subagent: agentId !== null,
         contextFill: async () => {
-          // the engine measures only the main conversation: a subagent's fill
-          // is what its own request was answered over, and its window is
-          // known only while it runs on the main conversation's model
-          if (agentId !== null) return subagentFill(r, windowFor(sessionId));
+          const configuredFor = async (model: unknown): Promise<number | null> => {
+            if (typeof model !== "string") return null;
+            try {
+              const variable = await $.env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+              return configuredCompactionWindow(model, await $.settings.read(), variable);
+            } catch (err) {
+              log.info(`compaction window read failed — the model's own counts: ${errText(err)}`);
+              return null;
+            }
+          };
+          if (agentId !== null) {
+            // the engine measures only the main conversation: a subagent's
+            // fill is what its own request was answered over, and its model's
+            // own window is known only when it is the main conversation's
+            const { tokens, model } = stepFill(r);
+            const own = model === state.getSessionModel() ? windowFor(sessionId) : null;
+            return { tokens, window: compactionWindow(own, await configuredFor(model)) };
+          }
           try {
             const { context } = await $.session.usage();
             // the engine measures itself only between turns; the floor
@@ -1855,7 +1882,8 @@ async function* onTurnStep($: any, e: AnyEvent, next: any) {
             if (typeof context.tokens === "number") {
               recordMeasure(sessionId, { window: context.window, tokens: context.tokens });
             }
-            return { tokens: context.tokens ?? null, window: context.window ?? null };
+            const configured = await configuredFor((e as { model?: unknown }).model);
+            return { tokens: context.tokens ?? null, window: compactionWindow(context.window ?? null, configured) };
           } catch (err) {
             log.info(`context read after a step failed — no compaction reminder now: ${errText(err)}`);
             return { tokens: null, window: null };
@@ -1881,18 +1909,19 @@ async function isRemindedSubagent(agentId: string): Promise<boolean> {
   return !state.subagentsFullyDisabled() && !bridge.isMachineryLoop(agentId) && !(await isPluginSpawnedLoop(agentId));
 }
 
-/** A subagent's context after a step: the tokens its request was answered
- *  over plus the answer (unknown when the step carried no usage). */
-function subagentFill(step: AnyEvent, mainWindow: number | null): { tokens: number | null; window: number | null } {
+/** A conversation's context after a step: the tokens its request was answered
+ *  over plus the answer, and the model that answered (unknown when the step
+ *  carried no usage). */
+function stepFill(step: AnyEvent): { tokens: number | null; model: string | null } {
   const usage = (step as { usage?: Partial<Record<string, unknown>> | null } | undefined)?.usage;
-  if (usage === null || usage === undefined) return { tokens: null, window: null };
+  if (usage === null || usage === undefined) return { tokens: null, model: null };
   const count = (field: string): number => (typeof usage[field] === "number" ? (usage[field] as number) : 0);
   const tokens =
     count("input_tokens") +
     count("cache_read_input_tokens") +
     count("cache_creation_input_tokens") +
     count("output_tokens");
-  return { tokens: tokens > 0 ? tokens : null, window: usage.model === state.getSessionModel() ? mainWindow : null };
+  return { tokens: tokens > 0 ? tokens : null, model: typeof usage.model === "string" ? usage.model : null };
 }
 
 /** When the main conversation's turn last started, whoever opened it — the
@@ -2082,11 +2111,7 @@ async function onTurnComplete($: any, e: AnyEvent, next: Next) {
         !state.isBootstrapBlocked() &&
         (agentId === null || (!bridge.isMachineryLoop(agentId) && !state.subagentsFullyDisabled()))
       ) {
-        try {
-          await getBinding(key, sessionId, agentId).captureInitialPromptForTurn();
-        } catch (err) {
-          report("initial-prompt capture failed", err);
-        }
+        await captureInitialPromptAtBoundary(key, sessionId, agentId);
       }
       // The wrap-up trigger evaluation: the turn is durable, the layered
       // check has run — the matrix decides whether the observe/build/select
@@ -2559,15 +2584,16 @@ async function onToolCall($: any, e: AnyEvent, next: Next) {
         },
       });
     } catch (err) {
-      report("owl_recall serve failed", err);
       if (err instanceof StoreLoadingError) {
         // the store's first load outran the tool-call budget: deny with a
         // retryable text instead of dying with the worker — the load keeps
         // running in the background and the next call serves
+        log.info(`owl_recall [${key}] answered "still loading": ${errText(err)}`);
         return {
           deny: "session-owl is still loading this session's memory — the store is being reconstructed. Try again in a moment.",
         };
       }
+      report("owl_recall serve failed", err);
       return { deny: `Error: session-owl recall failed: ${err instanceof Error ? err.message : String(err)}` };
     }
   }

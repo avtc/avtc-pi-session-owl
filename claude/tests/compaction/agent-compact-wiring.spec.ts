@@ -292,7 +292,31 @@ describe("the compaction reminder after a model step", () => {
     ]);
   });
 
-  test("another model's window is unknown: nothing to count back from", async () => {
+  test("a subagent on another model counts from the window configured for it", async () => {
+    h.settingsApi.set({ modelSettings: { "other-model": { autoCompactWindow: 500_000 } } });
+    h.sessionUsageApi.set(1_000_000);
+    h.sessionUsageApi.setTokens(50_000);
+    await step(0);
+    await agentStep("other-model", 429_000);
+    expect(h.sessionAppends).toEqual([]);
+    await agentStep("other-model", 440_000);
+    expect(h.sessionAppends).toEqual([
+      note(
+        "The context holds 440K of 500K tokens and compacts automatically when it fills up. Please leave your continue notes with owl_compact at a moment that suits your work.",
+        "ag-1",
+      ),
+    ]);
+  });
+
+  test("the main conversation counts from a lower configured window, not the model's own", async () => {
+    h.settingsApi.set({ modelSettings: { m: { autoCompactWindow: 500_000 } } });
+    h.sessionUsageApi.set(1_000_000);
+    h.sessionUsageApi.setTokens(440_000);
+    await step(0);
+    expect(h.sessionAppends).toEqual([note(main("440K").replace("1M", "500K"))]);
+  });
+
+  test("another model's window is unknown when none is configured: nothing to count back from", async () => {
     h.sessionUsageApi.set(1_000_000);
     h.sessionUsageApi.setTokens(50_000);
     await step(0);
