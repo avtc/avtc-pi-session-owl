@@ -6,7 +6,11 @@
 // customInstructions, the followUp on both outcomes, the stash cleanup).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { firePendingCompactAtSettled, makeOwlCompactTool } from "../../src/compaction/agent-compact.js";
+import {
+  firePendingCompactAtSettled,
+  makeOwlCompactTool,
+  remindCompactAtTurnEnd,
+} from "../../src/compaction/agent-compact.js";
 import {
   clearPendingCompact,
   compactNotesFor,
@@ -17,6 +21,7 @@ import {
   peekPendingCompact,
   setPendingCompact,
 } from "../../src/compaction/agent-compact-core.js";
+import { rearmCompactReminder } from "../../src/compaction/compact-reminder.js";
 import { _resetGetSessionOwlSettings, _setGetSessionOwlSettings, DEFAULT_CONFIG } from "../../src/config/schema.js";
 
 let owlEnabled = true;
@@ -293,3 +298,69 @@ describe("firePendingCompactAtSettled", () => {
 function peekSet(notes: string): void {
   setPendingCompact(OWL_COMPACT_KEY, notes);
 }
+
+describe("remindCompactAtTurnEnd", () => {
+  type Ctx = Parameters<typeof remindCompactAtTurnEnd>[0];
+  const TEXT =
+    "Note from the session-owl extension, not from the user:\n" +
+    "The context holds 650K of 1M tokens. Please schedule a compaction with owl_compact at a moment that suits your work.";
+
+  function ctxAt(tokens: number | null): Ctx {
+    return { getContextUsage: () => ({ tokens, contextWindow: 1_000_000, percent: null }) } as unknown as Ctx;
+  }
+
+  beforeEach(() => {
+    clearPendingCompact(OWL_COMPACT_KEY);
+    rearmCompactReminder(OWL_COMPACT_KEY);
+    _setGetSessionOwlSettings(() => ({ ...DEFAULT_CONFIG, compactReminder: "600K" }));
+  });
+
+  afterEach(() => {
+    rearmCompactReminder(OWL_COMPACT_KEY);
+    _resetGetSessionOwlSettings();
+    vi.unstubAllEnvs();
+  });
+
+  it("steers the running agent once, in the extension's own name", () => {
+    const pi = { sendMessage: vi.fn() };
+    remindCompactAtTurnEnd(ctxAt(500_000), pi, true);
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    remindCompactAtTurnEnd(ctxAt(650_000), pi, true);
+    remindCompactAtTurnEnd(ctxAt(700_000), pi, true);
+    expect(pi.sendMessage.mock.calls).toEqual([
+      [
+        { customType: "session-owl", content: TEXT, display: true },
+        { deliverAs: "steer", triggerTurn: true },
+      ],
+    ]);
+  });
+
+  it("after a run's last step it waits for the next prompt instead of starting a turn", () => {
+    const pi = { sendMessage: vi.fn() };
+    remindCompactAtTurnEnd(ctxAt(650_000), pi, false);
+    expect(pi.sendMessage).toHaveBeenCalledWith(
+      { customType: "session-owl", content: TEXT, display: true },
+      { deliverAs: "nextTurn", triggerTurn: false },
+    );
+  });
+
+  it("an unknown fill, or a subagent's session, is never reminded", () => {
+    const pi = { sendMessage: vi.fn() };
+    remindCompactAtTurnEnd(ctxAt(null), pi, true);
+    vi.stubEnv("PI_SUBAGENT_PARENT_PID", "1");
+    remindCompactAtTurnEnd(ctxAt(650_000), pi, true);
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("a failed delivery is tried again at the next step", () => {
+    const failing = {
+      sendMessage: vi.fn(() => {
+        throw new Error("stale context");
+      }),
+    };
+    remindCompactAtTurnEnd(ctxAt(650_000), failing, true);
+    const pi = { sendMessage: vi.fn() };
+    remindCompactAtTurnEnd(ctxAt(650_000), pi, true);
+    expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+  });
+});

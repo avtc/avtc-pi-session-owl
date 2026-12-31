@@ -28,6 +28,13 @@ import {
   peekPendingCompact,
   setPendingCompact,
 } from "../../core/src/compaction/agent-compact-core.js";
+import {
+  type CompactReminderSettings,
+  type ContextFill,
+  parseCompactReminder,
+  rearmCompactReminder,
+  takeCompactReminder,
+} from "../../core/src/compaction/compact-reminder.js";
 
 /** The tool result when a subagent calls owl_compact: the engine's compact
  *  call takes no agentId, so a plugin cannot start a subagent's compaction —
@@ -291,4 +298,31 @@ export function firePendingAgentCompact(
     })();
   });
   return true;
+}
+
+/** After a main-conversation model step: when the context reached the
+ *  compactReminder setting, append a note asking the agent once to schedule a
+ *  compaction. The engine delivers it with the next model request, inside the
+ *  running turn, under the plugin's name ("not from the user"). */
+export async function remindToCompact(
+  key: string,
+  settings: CompactReminderSettings,
+  deps: {
+    /** `$.session.usage()`'s context figure. */
+    contextFill: () => Promise<ContextFill>;
+    /** `$.session.append(...)` — the note. */
+    appendNote: (text: string) => Promise<unknown>;
+    log: (message: string) => void;
+  },
+): Promise<void> {
+  if (parseCompactReminder(settings.compactReminder) === null) return;
+  const reminder = takeCompactReminder(key, await deps.contextFill(), settings);
+  if (reminder === null) return;
+  try {
+    await deps.appendNote(reminder);
+    deps.log(`compaction reminder sent: ${reminder}`);
+  } catch (err) {
+    rearmCompactReminder(key);
+    deps.log(`compaction reminder failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }

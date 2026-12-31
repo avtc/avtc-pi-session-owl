@@ -10,7 +10,7 @@
 
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { getSessionOwlSettings } from "../config/schema.js";
+import { getSessionOwlSettings, isSubagentSession } from "../config/schema.js";
 import { isConflictPaused } from "../conflicts/pause.js";
 import { log } from "../log.js";
 import {
@@ -29,6 +29,7 @@ import {
   peekPendingCompact,
   setPendingCompact,
 } from "./agent-compact-core.js";
+import { rearmCompactReminder, takeCompactReminder } from "./compact-reminder.js";
 
 /** The owl_compact parameters: one required, unbounded string. */
 const OWL_COMPACT_PARAMS = Type.Object({
@@ -114,7 +115,7 @@ const STARTS_A_TURN = true;
 export interface FollowUpSender {
   sendMessage: (
     message: { customType: string; content: string; display: boolean },
-    options: { deliverAs: "steer" | "followUp"; triggerTurn: boolean },
+    options: { deliverAs: "steer" | "followUp" | "nextTurn"; triggerTurn: boolean },
   ) => unknown;
 }
 
@@ -140,6 +141,36 @@ function sendFollowUp(pi: FollowUpSender, text: string, ctx: ExtensionContext): 
       log.error(`continuation follow-up failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, FOLLOWUP_DEFER_MS);
+}
+
+/** Who the reminder comes from: pi hands the model an extension's message the
+ *  way it hands a user's, so the text itself says it is not one. */
+const REMINDER_SENDER = "Note from the session-owl extension, not from the user:";
+
+/** After a model step: when the context reached the compactReminder setting,
+ *  ask the agent once to schedule a compaction. A step that called tools gets
+ *  it as a steer, before the next model request; after a run's last step it
+ *  waits for the next prompt instead of starting a turn nobody asked for. A
+ *  subagent is never asked: ending its turn to compact would end its run. */
+export function remindCompactAtTurnEnd(ctx: ExtensionContext, pi: FollowUpSender, calledTools: boolean): void {
+  if (isSubagentSession() || typeof ctx.getContextUsage !== "function") return;
+  const usage = ctx.getContextUsage();
+  const reminder = takeCompactReminder(
+    OWL_COMPACT_KEY,
+    { tokens: usage?.tokens ?? null, window: usage?.contextWindow ?? null },
+    getSessionOwlSettings(),
+  );
+  if (reminder === null) return;
+  try {
+    pi.sendMessage(
+      { customType: OWN_MESSAGE_TYPE, content: `${REMINDER_SENDER}\n${reminder}`, display: SHOWN },
+      { deliverAs: calledTools ? "steer" : "nextTurn", triggerTurn: calledTools },
+    );
+    log.info(`compaction reminder sent: ${reminder}`);
+  } catch (err) {
+    rearmCompactReminder(OWL_COMPACT_KEY);
+    log.warn(`compaction reminder failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /** Whether the run ended on an error: its last assistant message carries

@@ -9,13 +9,14 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerUserCommands } from "./commands/user.js";
-import { firePendingCompactAtSettled, makeOwlCompactTool } from "./compaction/agent-compact.js";
+import { firePendingCompactAtSettled, makeOwlCompactTool, remindCompactAtTurnEnd } from "./compaction/agent-compact.js";
 import {
   clearPendingCompact,
   OWL_COMPACT_KEY,
   OWL_PAUSED_REASON,
   parseAgentCompactValue,
 } from "./compaction/agent-compact-core.js";
+import { rearmCompactReminder } from "./compaction/compact-reminder.js";
 import { compactionHook } from "./compaction/hook.js";
 import { getSessionOwlSettings, initSessionOwlSettings, reloadSessionOwlConfig } from "./config/schema.js";
 import { detectConflicts } from "./conflicts/detect.js";
@@ -163,8 +164,10 @@ export default function sessionOwlExtension(pi: ExtensionAPI): void {
     onSessionStart(event, ctx, pi, widget);
   });
   pi.on("session_shutdown", (_event, _ctx) => {
-    // a pending agent request never outlives its session
+    // a pending agent request never outlives its session, and the next one
+    // gets its own reminder
     clearPendingCompact(OWL_COMPACT_KEY);
+    rearmCompactReminder(OWL_COMPACT_KEY);
     onSessionShutdown(_event, widget);
   });
 
@@ -187,7 +190,7 @@ export default function sessionOwlExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("turn_end", (_event, ctx) => {
+  pi.on("turn_end", (event, ctx) => {
     const settings = getSessionOwlSettings();
     // enabled=false / conflict-pause off-path: no work, no capture, no background
     // run — but still render the widget once so the pause LINE stays honest
@@ -219,6 +222,11 @@ export default function sessionOwlExtension(pi: ExtensionAPI): void {
       onTurnEnd({ ctx, settings });
     } catch (err) {
       log.error("turn_end: trigger evaluation failed", err);
+    }
+    try {
+      remindCompactAtTurnEnd(ctx, pi, event.toolResults.length > 0);
+    } catch (err) {
+      log.error("turn_end: compaction reminder failed", err);
     }
   });
 

@@ -206,3 +206,35 @@ describe("owl_compact fire at turn.complete", () => {
     },
   );
 });
+
+describe("the compaction reminder after a model step", () => {
+  const NOTE =
+    "The context holds 850K of 1M tokens. Please schedule a compaction with owl_compact at a moment that suits your work.";
+  const step = (index: number, agentId?: string) =>
+    h.dispatch("turn.step", { turnId: "t-1", index, model: "m", ...(agentId === undefined ? {} : { agentId }) });
+
+  test("the step that reaches the setting appends one note; a compaction arms the next", async () => {
+    h.sessionUsageApi.set(1_000_000);
+    h.sessionUsageApi.setTokens(700_000);
+    await step(0);
+    expect(h.sessionAppends).toEqual([]);
+    h.sessionUsageApi.setTokens(850_000);
+    await step(1);
+    await step(2);
+    expect(h.sessionAppends).toEqual([{ message: { type: "user", content: [{ type: "text", text: NOTE }] } }]);
+    h.sessionUsageApi.setTokens(40_000);
+    await step(3);
+    h.sessionUsageApi.setTokens(850_000);
+    await step(4);
+    expect(h.sessionAppends).toHaveLength(2);
+  });
+
+  test("a subagent's step never reminds, and a failed context read stays quiet", async () => {
+    h.sessionUsageApi.set(1_000_000);
+    h.sessionUsageApi.setTokens(850_000);
+    await step(0, "ag-1");
+    h.sessionUsageApi.set(null, new Error("no reading"));
+    await step(1);
+    expect(h.sessionAppends).toEqual([]);
+  });
+});

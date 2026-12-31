@@ -96,6 +96,7 @@ export function createHarness() {
   // the session noun's usage getter: the window `$.session.usage()` answers
   // in this test (the widget's denominator seed at start)
   let sessionUsageWindow: number | null = 128_000;
+  let sessionUsageTokens: number | null = null;
   let sessionUsageError: Error | null = null;
   const processRuns: string[][] = [];
   let sessionRows: Array<{ uuid?: string }> | null = null;
@@ -109,6 +110,8 @@ export function createHarness() {
   // agent-initiated compaction's fire + continuation)
   const sessionCompacts: Array<{ instructions?: string }> = [];
   const promptSubmits: Array<{ text: string }> = [];
+  // the rows a plugin appended to the conversation ($.session.append)
+  const sessionAppends: Array<{ message: { type: string; content: Array<{ type: string; text: string }> } }> = [];
   // the refusals the next compact calls throw, in order (none = it stands)
   const compactRejections: string[] = [];
   // the host-held session values ($.state): they outlive a fresh copy of the
@@ -285,7 +288,18 @@ export function createHarness() {
       usage: async () => {
         if (sessionUsageError !== null) throw sessionUsageError;
         if (sessionUsageWindow === null) throw new Error("no session usage in this test");
-        return { startedAt: 0, context: { window: sessionUsageWindow }, rateLimits: [] };
+        return {
+          startedAt: 0,
+          context: {
+            window: sessionUsageWindow,
+            ...(sessionUsageTokens === null ? {} : { tokens: sessionUsageTokens }),
+          },
+          rateLimits: [],
+        };
+      },
+      append: async (input: { message: { type: string; content: Array<{ type: string; text: string }> } }) => {
+        sessionAppends.push(input);
+        return { message: input.message, uuid: `note-${sessionAppends.length}` };
       },
     },
     // the ui noun: resolve hands a Box/Text table for render-hook tests;
@@ -479,6 +493,7 @@ export function createHarness() {
     processRuns,
     sessionCompacts,
     promptSubmits,
+    sessionAppends,
     /** Queue a refusal for the next $.session.compact call. */
     rejectNextCompact: (message: string) => {
       compactRejections.push(message);
@@ -506,6 +521,10 @@ export function createHarness() {
       set(window: number | null, error?: Error) {
         sessionUsageWindow = window;
         sessionUsageError = error ?? null;
+      },
+      /** The context's fill ($.session.usage()'s tokens; null = no reading). */
+      setTokens(tokens: number | null) {
+        sessionUsageTokens = tokens;
       },
     },
     settingsApi: {

@@ -18,6 +18,8 @@ import {
   OWL_PAUSED_REASON,
   parseAgentCompactValue,
 } from "../core/src/compaction/agent-compact-core.js";
+import { rearmCompactReminder } from "../core/src/compaction/compact-reminder.js";
+import { getSessionOwlSettings } from "../core/src/config/schema.js";
 import { log } from "../core/src/log.js";
 import { captureAppend, getCapture, releaseAllCaptures, releaseCapture } from "../host/capture/append-handler.js";
 import { flushTurn } from "../host/capture/flush.js";
@@ -41,6 +43,7 @@ import {
   clearAgentCompactFiringForSession,
   dropAgentCompact,
   firePendingAgentCompact,
+  remindToCompact,
   serveOwlCompactCall,
   takeYieldedTurn,
   yieldTurnToPendingCompact,
@@ -1550,6 +1553,7 @@ async function teardownSessions(opts: { flush: boolean }): Promise<void> {
   if (endedSessionId !== null) {
     clearPendingCompactForSession(endedSessionId);
     clearAgentCompactFiringForSession(endedSessionId);
+    rearmCompactReminder(state.conversationKey(endedSessionId, null));
   }
   await state.sessionEndBody();
   // durability before teardown: any still-buffered ledger records (a run
@@ -1832,6 +1836,33 @@ async function* onTurnStep($: any, e: AnyEvent, next: any) {
     clockAfter,
   }) as unknown as AsyncGenerator<AnyEvent, AnyEvent>;
   const r = yield* relay;
+  if (e && typeof (e as { agentId?: unknown }).agentId === "undefined") {
+    try {
+      const sessionId = state.getCurrentSession();
+      if (sessionId !== null && !isOwlDormant()) {
+        await remindToCompact(state.conversationKey(sessionId, null), getSessionOwlSettings(), {
+          contextFill: async () => {
+            try {
+              const { context } = await $.session.usage();
+              // the engine measures itself only between turns; the floor
+              // owl_compact checks reads this fresher figure too
+              if (typeof context.tokens === "number") {
+                recordMeasure(sessionId, { window: context.window, tokens: context.tokens });
+              }
+              return { tokens: context.tokens ?? null, window: context.window ?? null };
+            } catch (err) {
+              log.info(`context read after a step failed — no compaction reminder now: ${errText(err)}`);
+              return { tokens: null, window: null };
+            }
+          },
+          appendNote: (text) => $.session.append({ message: { type: "user", content: [{ type: "text", text }] } }),
+          log: (message) => log.info(message),
+        });
+      }
+    } catch (err) {
+      report("compaction reminder failed", err);
+    }
+  }
   return r;
 }
 

@@ -5,6 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { TypeContext } from "avtc-pi-settings-ui";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseAgentCompactValue } from "../../src/compaction/agent-compact-core.js";
+import { parseCompactReminder } from "../../src/compaction/compact-reminder.js";
 import type { SessionOwlConfig } from "../../src/config/schema.js";
 import {
   _resetGetSessionOwlSettings,
@@ -12,6 +13,7 @@ import {
   _setGetSessionOwlSettings,
   _setRegisterSettingsCommand,
   AGENT_COMPACT_THRESHOLD_TYPE,
+  COMPACT_REMINDER_TYPE,
   DEFAULT_CONFIG,
   getSessionOwlSettings,
   initSessionOwlSettings,
@@ -50,6 +52,7 @@ const EXPECTED_IDS = [
   "defaultThinkingLevel",
   "renderMode",
   "agentCompact",
+  "compactReminder",
   "observerMode",
   "builderMode",
   "selectorMode",
@@ -203,6 +206,7 @@ describe("SESSION_OWL_SCHEMA", () => {
       defaultThinkingLevel: "thinking-level",
       renderMode: "string",
       agentCompact: "agent-compact-threshold",
+      compactReminder: "compact-reminder-threshold",
       observerMode: "string",
       builderMode: "string",
       selectorMode: "string",
@@ -429,6 +433,34 @@ describe("agent-compact-threshold type (agentCompact's custom settings type)", (
       expect(setting.mode).toBe(input === "off" ? "off" : "on");
       const expected = /^on>(\d+)K$/i.exec(parsed as string);
       expect(setting.thresholdK).toBe(expected !== null ? Number.parseInt(expected[1] as string, 10) : null);
+    }
+  });
+});
+
+describe("compact-reminder-threshold type (compactReminder's custom settings type)", () => {
+  const typeDef = COMPACT_REMINDER_TYPE;
+  const ctx: TypeContext = { presets: [["off", "off"]] };
+
+  it("reads a typed number as thousands of tokens", () => {
+    expect(typeDef.parse("100", ctx)).toBe("100K");
+    expect(typeDef.parse(" 350k ", ctx)).toBe("350K");
+    expect(typeDef.parse("off", ctx)).toBe("off");
+    for (const input of ["0", "", "abc", "-5", "1.5"]) expect(typeDef.parse(input, ctx)).toBeUndefined();
+  });
+
+  it("prefills the custom input with the bare number", () => {
+    expect(typeDef.toInputPrefill?.("350K", ctx)).toBe("350");
+    expect(typeDef.toInputPrefill?.("off", ctx)).toBe("");
+  });
+
+  it("the setting ships 800K, and every preset is one the reminder understands", () => {
+    const row = SESSION_OWL_SCHEMA.settings.find((s) => s.id === "compactReminder");
+    expect(row?.defaultValue).toBe("800K");
+    const presets = ["off", "200K", "400K", "600K", "800K"];
+    expect(row?.presets).toEqual(presets);
+    for (const preset of presets) {
+      expect(typeDef.parse(preset, ctx)).toBe(preset);
+      expect(parseCompactReminder(preset)).toBe(preset === "off" ? null : Number.parseInt(preset, 10) * 1000);
     }
   });
 });

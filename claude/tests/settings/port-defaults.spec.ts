@@ -16,14 +16,16 @@ import {
 } from "../../../node_modules/avtc-claude-settings-ui/dist/index.js";
 import {
   AGENT_COMPACT_THRESHOLD_TYPE,
+  COMPACT_REMINDER_TYPE,
   SESSION_OWL_SCHEMA,
   type SessionOwlConfig,
 } from "../../core/src/config/schema.js";
 
-// The custom agentCompact type registers at schema-import into that import's
+// The custom compaction types register at schema-import into that import's
 // settings-lib instance; this spec drives the lib through its own literal-path
 // instance, so re-register there (idempotent either way).
 registerTypeDefinition(AGENT_COMPACT_THRESHOLD_TYPE);
+registerTypeDefinition(COMPACT_REMINDER_TYPE);
 
 import { OWL_CLAUDE_SCHEMA, PORT_DEFAULTS_CONFIG } from "../../host/settings/consumer.js";
 import {
